@@ -14,7 +14,7 @@ import (
 )
 
 // Tool implements the Backend+EventSource interface over the in-process BiDi
-// browser: the same tool names/arguments/results as the old Node sidecar.
+// browser: the same tool names/arguments/results as the legacy sidecar.
 func (b *Browser) Tool(ctx context.Context, tool string, args map[string]any) (SidecarResult, error) {
 	if args == nil {
 		args = map[string]any{}

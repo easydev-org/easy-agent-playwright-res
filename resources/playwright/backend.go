@@ -1,27 +1,24 @@
-// Package playwright is the browser-automation resource service: a Go API over a
-// Node Playwright sidecar (playwright-core + headless Chromium). One browser
-// context per resource binding (resource_id); the provider never sees agents.
+// Package playwright is the browser-automation resource service: a Go API over
+// an in-process WebDriver BiDi browser backend (Firefox native BiDi by default,
+// Chrome via chromedriver optionally). No Node, no Playwright, no driver SDK.
+// One or more browser contexts per resource binding (resource_id); the provider
+// never sees agents.
 package playwright
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
-	"strings"
 	"sync"
-	"time"
 )
 
-// Backend is the sidecar seam. Sidecar is the real implementation; Fake is used
-// in unit tests (no browser needed).
+// Backend is the browser seam. Browser (browser.go/tools.go) is the real
+// implementation; Fake is used in unit tests (no browser needed).
 type Backend interface {
 	Tool(ctx context.Context, tool string, args map[string]any) (SidecarResult, error)
 }
 
+// SidecarResult is a tool call result (kept name for compatibility).
 type SidecarResult struct {
 	OK      bool           `json:"ok"`
 	Content string         `json:"content,omitempty"`
@@ -36,61 +33,12 @@ type SidecarFile struct {
 	Mime   string `json:"mime"`
 }
 
-// Sidecar talks to the Node sidecar at base (e.g. http://127.0.0.1:9222).
-type Sidecar struct {
-	base string
-	http *http.Client
-}
-
-func NewSidecar(base string) *Sidecar {
-	return &Sidecar{base: strings.TrimRight(base, "/"), http: &http.Client{Timeout: 120 * time.Second}}
-}
-
-func (s *Sidecar) Health(ctx context.Context) error {
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, s.base+"/healthz", nil)
-	resp, err := s.http.Do(req)
-	if err != nil {
-		return err
-	}
-	resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		return fmt.Errorf("sidecar health: %s", resp.Status)
-	}
-	return nil
-}
-
-func (s *Sidecar) Tool(ctx context.Context, tool string, args map[string]any) (SidecarResult, error) {
-	body, _ := json.Marshal(map[string]any{"tool": tool, "args": args})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.base+"/tool", bytes.NewReader(body))
-	if err != nil {
-		return SidecarResult{}, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := s.http.Do(req)
-	if err != nil {
-		return SidecarResult{}, err
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode >= 300 {
-		return SidecarResult{}, fmt.Errorf("sidecar %s: %s", resp.Status, strings.TrimSpace(string(raw)))
-	}
-	var out SidecarResult
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return SidecarResult{}, fmt.Errorf("sidecar decode: %w", err)
-	}
-	if !out.OK && out.Error != "" {
-		return out, fmt.Errorf("%s", out.Error)
-	}
-	return out, nil
-}
-
 // Fake is an in-memory backend for tests (no browser).
 type Fake struct {
-	mu      sync.Mutex
-	called  []string
+	mu       sync.Mutex
+	called   []string
 	contexts int
-	pageURL string
+	pageURL  string
 }
 
 func NewFake() *Fake { return &Fake{pageURL: "about:blank"} }
@@ -146,59 +94,18 @@ func (f *Fake) Tool(_ context.Context, tool string, args map[string]any) (Sideca
 	}
 }
 
-// EventSource is implemented by the real sidecar: it exposes the BiDi event
+// EventSource is implemented by the browser backend: it exposes the BiDi event
 // stream (console-entry, network-request, network-response, user-prompt-opened,
-// navigation-started, loaded, context-closed) for ARP event forwarding.
+// navigation-started, loaded, context-closed, script-result) for ARP event
+// forwarding.
 type SidecarEvent struct {
-	Seq         int64          `json:"seq"`
-	Type        string         `json:"type"`
-	ContextID   string         `json:"user_context"`
-	Payload     map[string]any `json:"payload"`
-	At          int64          `json:"at"`
+	Seq       int64          `json:"seq"`
+	Type      string         `json:"type"`
+	ContextID string         `json:"user_context"`
+	Payload   map[string]any `json:"payload"`
+	At        int64          `json:"at"`
 }
 
 type EventSource interface {
 	Events(ctx context.Context, after int64) ([]SidecarEvent, int64, error)
-}
-
-func (s *Sidecar) Events(ctx context.Context, after int64) ([]SidecarEvent, int64, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.base+"/events?after="+itoa64(after), nil)
-	if err != nil {
-		return nil, after, err
-	}
-	resp, err := s.http.Do(req)
-	if err != nil {
-		return nil, after, err
-	}
-	defer resp.Body.Close()
-	var out struct {
-		Events []SidecarEvent `json:"events"`
-		Last   int64          `json:"last"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, after, err
-	}
-	return out.Events, out.Last, nil
-}
-
-func itoa64(n int64) string {
-	if n == 0 {
-		return "0"
-	}
-	neg := n < 0
-	if neg {
-		n = -n
-	}
-	var b [24]byte
-	i := len(b)
-	for n > 0 {
-		i--
-		b[i] = byte('0' + n%10)
-		n /= 10
-	}
-	if neg {
-		i--
-		b[i] = '-'
-	}
-	return string(b[i:])
 }

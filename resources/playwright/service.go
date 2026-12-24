@@ -30,7 +30,7 @@ type Service struct {
 	subs    map[string]map[string]bool // resource_id -> subscribed event types
 	notify  Notifier
 	evMu    sync.Mutex
-	evAfter int64 // sidecar event cursor
+	evAfter int64 // browser event cursor
 
 }
 
@@ -135,7 +135,7 @@ func (s *Service) createContextID(ctx context.Context, rid string, args map[stri
 	}
 	newID, _ := res.Data["context_id"].(string)
 	if newID == "" {
-		return "", fmt.Errorf("sidecar did not return context_id")
+		return "", fmt.Errorf("browser did not return context_id")
 	}
 	s.mu.Lock()
 	set := s.ctxs[rid]
@@ -807,10 +807,10 @@ func (s *Service) register() {
 		})
 	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "file-upload", Effect: "write", RequiredScope: "browser:write", RequiredRole: "user", TimeoutMS: 60000,
 		Description:  "Upload files given by file codes into the page's <input type=file>. (Sidecar receives names; codes are resolved through the file service.)",
-		Descriptions: arp.L("Upload files given by file codes into the page's <input type=file>. (Sidecar receives names; codes are resolved through the file service.)", "把文件代码对应的文件上传到页面的 <input type=file>。（sidecar 接收文件名；文件代码通过文件服务解析。）")},
+		Descriptions: arp.L("Upload files given by file codes into the page's <input type=file>. (Codes are resolved through the file service; the browser receives temp files.)", "把文件代码对应的文件上传到页面的 <input type=file>。（文件代码通过文件服务解析，浏览器后端接收临时文件。）")},
 		func(ctx *arp.Ctx, a FileUploadArgs) (any, *arp.Error) {
-			// The sidecar's setInputFiles needs local files; for a remote/CDP browser
-			// we send {name, base64} entries and the sidecar writes temp files.
+			// input.setFiles needs local files; we send {name, base64} entries and
+			// the browser backend writes temp files.
 			files := make([]map[string]any, 0, len(a.Codes))
 			for _, code := range a.Codes {
 				data, mt, err := s.downloadFileBytes(ctx.Cancel, code)
@@ -1035,7 +1035,7 @@ func (s *Service) resourceForContextID(cid string) string {
 	return ""
 }
 
-// StartEventPoll polls the sidecar's BiDi event log and republishes subscribed
+// StartEventPoll polls the browser backend's BiDi event log and republishes subscribed
 // events as ARP events (core routes them to grant holders by resource_id).
 func (s *Service) StartEventPoll(ctx context.Context) {
 	es, ok := s.be.(EventSource)
@@ -1056,7 +1056,7 @@ func (s *Service) StartEventPoll(ctx context.Context) {
 					continue
 				}
 				if last < cur {
-					// sidecar restarted: its event sequence restarted from 0
+					// browser restarted: its event sequence restarted from 0
 					s.setCursor(0)
 					continue
 				}

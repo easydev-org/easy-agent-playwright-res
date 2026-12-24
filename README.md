@@ -1,16 +1,17 @@
 # easy-agent-playwright-res
 
 Browser-automation **resource service** for easy-agent (ARP v1 over NATS), the successor of
-`easyagent-playwright-ext`. It drives headless Chromium via Playwright (`playwright-core`),
-one or more isolated browser contexts per resource (no shared state across Agents),
-and takes screenshots/PDFs through the public **file service** (`file:<code>`).
+`easyagent-playwright-ext`. It drives a headless browser over **WebDriver BiDi**
+implemented in Go (no Node, no Playwright), with one or more isolated browser contexts per
+resource (no shared state across Agents), and takes screenshots/PDFs through the public
+**file service** (`file:<code>`).
 
 ## Shape
 
 - Resource type `browser`, `stateful: true`. Resource id `browser/<session>` (per-Agent
   binding); the provider keeps a map `resource_id → {context}` and does **not** know agent
-  identities. Roles: `developer` (drive the browser), `maintainer` (same + close all),
-  `watcher` (read-only: snapshot/console/network/storage-state).
+  identities. Single role `user`: everyone granted the resource can call every method and
+  watch every event.
 - **Multiple contexts per resource**: `create-context` creates a new isolated BrowserContext each call (returns `context_id`); a browser resource may own many contexts; `list-contexts` lists them; `close-context` takes `context_id` (or `all:true`). When the resource has exactly one context, `context_id` may be omitted; with several contexts it is required.
 - **In-process WebDriver BiDi backend** (Go, no Node, no Playwright, no driver SDK):
   `bidi.go` is a small BiDi WebSocket client; `browser.go` + `tools.go` implement the
@@ -22,8 +23,6 @@ and takes screenshots/PDFs through the public **file service** (`file:<code>`).
   - **Chrome** (`-browser chrome`): Chrome does not speak BiDi natively; the backend
     creates a session through chromedriver (`webSocketUrl: true`) and talks BiDi to the
     returned `webSocketUrl`. Not the default.
-- The legacy `resources/playwright/sidecar/sidecar.mjs` Node sidecar is kept only for
-  reference/backward comparison; the service no longer uses it.
 - The accessibility snapshot (`snapshot`) is computed in-page by a JS function (roles +
   accessible-ish names + interactive markers `data-ai-ref`), because BiDi has no native
   AX tree API; refs resolve by `[data-ai-ref="eN"]`, and selectors support CSS, `//xpath`,
@@ -44,13 +43,13 @@ and takes screenshots/PDFs through the public **file service** (`file:<code>`).
     (`console-entry`, `network-request`, `network-response`, `user-prompt-opened`,
     `navigation-started`, `loaded`, `context-closed`, `script-result`). Subscribed events are pushed
     as ARP `Event`s on the resource id (core routes them to grant holders by resource_id). The
-    sidecar keeps a cursor event log (`GET /events?after=N`) that the Go service polls; the pull
-    methods (`console-messages`, `network-requests`, `job-result`) still work as a fallback.
+    browser backend keeps a cursor event log that the Go service polls; the pull methods
+    (`console-messages`, `network-requests`, `job-result`) still work as a fallback.
   - `context_id` selects which browser context a call targets (omitted when the resource has
     exactly one). Single role `user`: everyone granted the resource can call every method and watch.
-- Everything goes over WebDriver BiDi; no CDP and no Playwright dependency in the sidecar.
+- Everything goes over WebDriver BiDi; no CDP and no Playwright dependency in the browser backend.
 - Targets accept a snapshot `ref` (e.g. `e12`) or a Playwright selector.
-- Everything goes over WebDriver BiDi; no CDP and no Playwright dependency in the sidecar.
+- Everything goes over WebDriver BiDi; no CDP and no Playwright dependency in the browser backend.
 - Targets accept a snapshot `ref` (e.g. `e12`) or a Playwright selector.
 - No webhooks, no NATS beyond ARP invokes; the resource pushes no events in v1.
 

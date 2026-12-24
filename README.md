@@ -11,6 +11,7 @@ and takes screenshots/PDFs through the public **file service** (`file:<code>`).
   binding); the provider keeps a map `resource_id → {context}` and does **not** know agent
   identities. Roles: `developer` (drive the browser), `maintainer` (same + close all),
   `watcher` (read-only: snapshot/console/network/storage-state).
+- **Multiple contexts per resource**: `create_context` creates a new isolated BrowserContext each call (returns `context_id`); a browser resource may own many contexts; `list_contexts` lists them; `close_context` takes `context_id` (or `all:true`). When the resource has exactly one context, `context_id` may be omitted; with several contexts it is required.
 - A Node sidecar (`resources/playwright/sidecar/sidecar.mjs`, `playwright-core` +
   Chrome headless shell) owns the browser: contexts, pages, accessibility snapshot,
   locator engine, screenshot/PDF capture. The Go service speaks HTTP to it, so Go never
@@ -48,4 +49,4 @@ curl -X POST :8080/v1/grants -d '{"agent_id":"a1","resource_type":"browser","res
 Implemented: the 28-tool surface of `easyagent-playwright-ext` (renamed to snake_case Go
 methods; same semantics) minus the multi-session `all`/`context_id` bookkeeping — the
 `context_id` is the resource binding, so per-Agent isolation is by `resource_id`.
-`run_code` replaces `browser-run-code-unsafe` (embedding Playwright JS against `page`).
+`run_code` is the escape hatch (Playwright JS snippet against `page`/`context`); method names are unprefixed (no `browser-` prefix) because invokes are already scoped by resource_id.

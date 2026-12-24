@@ -106,11 +106,11 @@ func (f *Fake) Tool(_ context.Context, tool string, args map[string]any) (Sideca
 	defer f.mu.Unlock()
 	f.called = append(f.called, tool)
 	switch tool {
-	case "create_context":
+	case "create-context":
 		f.contexts++
 		id := fmt.Sprintf("ctx_%d", f.contexts)
 		return SidecarResult{OK: true, Content: "browser context created: " + id, Data: map[string]any{"context_id": id}}, nil
-	case "close_context":
+	case "close-context":
 		return SidecarResult{OK: true, Content: "context closed"}, nil
 	case "navigate":
 		f.pageURL, _ = args["url"].(string)
@@ -118,24 +118,24 @@ func (f *Fake) Tool(_ context.Context, tool string, args map[string]any) (Sideca
 	case "snapshot":
 		elems := []map[string]any{{"ref": "e1", "role": "link", "name": "Example link", "tag": "a", "href": "https://example.com/"}}
 		return SidecarResult{OK: true, Content: "Page: Fake Page (" + f.pageURL + ")\ne1 link \"Example link\"", Data: map[string]any{"url": f.pageURL, "title": "Fake Page", "elements": elems}}, nil
-	case "take_screenshot":
+	case "take-screenshot":
 		// 1x1 transparent PNG
 		png, _ := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=")
 		return SidecarResult{OK: true, Content: fmt.Sprintf("screenshot captured (png, %d bytes)", len(png)),
 			Data: map[string]any{"bytes": len(png), "type": "png"},
 			File: &SidecarFile{Name: "screenshot.png", Base64: base64.StdEncoding.EncodeToString(png), Mime: "image/png"}}, nil
-	case "pdf_save":
+	case "pdf-save":
 		pdf := []byte("%PDF-1.4 fake pdf")
 		return SidecarResult{OK: true, Content: fmt.Sprintf("pdf captured (%d bytes)", len(pdf)),
 			Data: map[string]any{"bytes": len(pdf)},
 			File: &SidecarFile{Name: "page.pdf", Base64: base64.StdEncoding.EncodeToString(pdf), Mime: "application/pdf"}}, nil
-	case "console_messages":
+	case "console-messages":
 		return SidecarResult{OK: true, Content: "[log] hello from page", Data: map[string]any{"messages": []map[string]any{{"type": "log", "text": "hello from page"}}}}, nil
-	case "network_requests":
+	case "network-requests":
 		return SidecarResult{OK: true, Content: "0 GET 200 " + f.pageURL, Data: map[string]any{"requests": []map[string]any{{"url": f.pageURL, "method": "GET", "status": 200}}}}, nil
 	case "tabs":
 		return SidecarResult{OK: true, Content: "0: " + f.pageURL, Data: map[string]any{"tabs": []map[string]any{{"index": 0, "url": f.pageURL}}}}, nil
-	case "storage_state":
+	case "storage-state":
 		return SidecarResult{OK: true, Content: "{}", Data: map[string]any{"cookies": []any{}, "origins": []any{}}}, nil
 	default:
 		return SidecarResult{OK: true, Content: tool + " ok", Data: map[string]any{"ok": true, "url": f.pageURL}}, nil

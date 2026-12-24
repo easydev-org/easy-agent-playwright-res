@@ -43,7 +43,7 @@ async function closeSession(id) {
 
 async function getSession(id) {
   const s = sessions.get(id)
-  if (!s) throw new Error('unknown context_id ' + id + ' (call create_context first)')
+  if (!s) throw new Error('unknown context_id ' + id + ' (call create-context first)')
   s.lastUsed = Date.now()
   return s
 }
@@ -358,7 +358,7 @@ const server = http.createServer(async (req, res) => {
     let out
     try {
       const j = JSON.parse(body || '{}')
-      const fn = TOOLS[j.tool]
+      const fn = TOOLS[j.tool] || TOOLS[String(j.tool || '').replace(/-/g, '_')]
       if (!fn) throw new Error('unknown tool ' + j.tool)
       out = await fn(j.args || {})
       out.ok = true

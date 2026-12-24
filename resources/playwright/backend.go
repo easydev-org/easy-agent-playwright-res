@@ -106,16 +106,16 @@ func (f *Fake) Tool(_ context.Context, tool string, args map[string]any) (Sideca
 	defer f.mu.Unlock()
 	f.called = append(f.called, tool)
 	switch tool {
-	case "create-context":
+	case "browsing-context-create":
 		f.contexts++
 		id := fmt.Sprintf("ctx_%d", f.contexts)
-		return SidecarResult{OK: true, Content: "browser context created: " + id, Data: map[string]any{"context_id": id}}, nil
-	case "close-context":
+		return SidecarResult{OK: true, Content: "bidi user context created: " + id, Data: map[string]any{"user_context": id}}, nil
+	case "browsing-context-close":
 		return SidecarResult{OK: true, Content: "context closed"}, nil
-	case "navigate":
+	case "browsing-context-navigate":
 		f.pageURL, _ = args["url"].(string)
 		return SidecarResult{OK: true, Content: "navigated to " + f.pageURL, Data: map[string]any{"url": f.pageURL, "status": 200, "title": "Fake Page"}}, nil
-	case "snapshot":
+	case "page-snapshot":
 		elems := []map[string]any{{"ref": "e1", "role": "link", "name": "Example link", "tag": "a", "href": "https://example.com/"}}
 		return SidecarResult{OK: true, Content: "Page: Fake Page (" + f.pageURL + ")\ne1 link \"Example link\"", Data: map[string]any{"url": f.pageURL, "title": "Fake Page", "elements": elems}}, nil
 	case "take-screenshot":
@@ -133,7 +133,7 @@ func (f *Fake) Tool(_ context.Context, tool string, args map[string]any) (Sideca
 		return SidecarResult{OK: true, Content: "[log] hello from page", Data: map[string]any{"messages": []map[string]any{{"type": "log", "text": "hello from page"}}}}, nil
 	case "network-requests":
 		return SidecarResult{OK: true, Content: "0 GET 200 " + f.pageURL, Data: map[string]any{"requests": []map[string]any{{"url": f.pageURL, "method": "GET", "status": 200}}}}, nil
-	case "tabs":
+	case "browsing-context-tabs":
 		return SidecarResult{OK: true, Content: "0: " + f.pageURL, Data: map[string]any{"tabs": []map[string]any{{"index": 0, "url": f.pageURL}}}}, nil
 	case "storage-state":
 		return SidecarResult{OK: true, Content: "{}", Data: map[string]any{"cookies": []any{}, "origins": []any{}}}, nil

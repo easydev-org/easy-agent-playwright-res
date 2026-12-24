@@ -674,8 +674,9 @@ const ALIASES = {
   'network-requests': 'network_requests', 'network-request': 'network_request', 'storage-state': 'storage_state',
 }
 function normalizeArgs(args) {
-  if (args && args.context_id && !args.context_id) { args.context_id = args.context_id; delete args.context_id }
-  return args || {}
+  args = args || {}
+  if (args.user_context && !args.context_id) { args.context_id = args.user_context; delete args.user_context }
+  return args
 }
 function lookupTool(name) {
   const n = String(name || '')

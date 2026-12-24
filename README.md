@@ -12,14 +12,18 @@ and takes screenshots/PDFs through the public **file service** (`file:<code>`).
   identities. Roles: `developer` (drive the browser), `maintainer` (same + close all),
   `watcher` (read-only: snapshot/console/network/storage-state).
 - **Multiple contexts per resource**: `create-context` creates a new isolated BrowserContext each call (returns `context_id`); a browser resource may own many contexts; `list-contexts` lists them; `close-context` takes `context_id` (or `all:true`). When the resource has exactly one context, `context_id` may be omitted; with several contexts it is required.
-- A Node sidecar (`resources/playwright/sidecar/sidecar.mjs`) owns the browser through
-  **WebDriver BiDi** (no CDP, no Playwright): it starts a BiDi session via chromedriver
-  (`webSocketUrl: true`), creates one `browser.createUserContext` + tab per context,
-  subscribes to `log.entryAdded`, `network.beforeRequestSent/responseCompleted`,
-  `browsingContext.userPromptOpened`, and runs every action as BiDi commands
-  (`script.evaluate`, `input.performActions`, `browsingContext.*`, `storage.*`).
-  Requirements: `chromedriver` matching the installed Chrome, and a `CHROME_BIN` if Chrome
-  is not on PATH (e.g. `/root/.cache/ms-playwright/chromium-1260/chrome-linux64/chrome`).
+- **In-process WebDriver BiDi backend** (Go, no Node, no Playwright, no driver SDK):
+  `bidi.go` is a small BiDi WebSocket client; `browser.go` + `tools.go` implement the
+  whole tool surface directly over BiDi.
+  - **Default: Firefox** (`-browser firefox`, `-browser-binary` / `FIREFOX_BIN`): Firefox
+    speaks BiDi natively — started with `--headless --remote-debugging-port <port>
+    --remote-allow-origins *`, the Go client connects to `ws://127.0.0.1:<port>/session`
+    and sends `session.new`. **No driver executable needed.**
+  - **Chrome** (`-browser chrome`): Chrome does not speak BiDi natively; the backend
+    creates a session through chromedriver (`webSocketUrl: true`) and talks BiDi to the
+    returned `webSocketUrl`. Not the default.
+- The legacy `resources/playwright/sidecar/sidecar.mjs` Node sidecar is kept only for
+  reference/backward comparison; the service no longer uses it.
 - The accessibility snapshot (`snapshot`) is computed in-page by a JS function (roles +
   accessible-ish names + interactive markers `data-ai-ref`), because BiDi has no native
   AX tree API; refs resolve by `[data-ai-ref="eN"]`, and selectors support CSS, `//xpath`,
@@ -55,11 +59,10 @@ and takes screenshots/PDFs through the public **file service** (`file:<code>`).
 ```sh
 # chromedriver (matches the Chrome build) + chrome
 chromedriver --port=9515 &
-# sidecar (Node, no npm deps; uses global fetch/WebSocket)
-CHROME_BIN=/root/.cache/ms-playwright/chromium-1260/chrome-linux64/chrome node resources/playwright/sidecar/sidecar.mjs 9222
-# service
+# service (in-process BiDi; default Firefox, no chromedriver)
 go build -o bin/playwright-res ./cmd/playwright-res
-./playwright-res -addr :8094 -nats nats://127.0.0.1:4222 -sidecar http://127.0.0.1:9222 -files-url http://127.0.0.1:8080
+FIREFOX_BIN=/path/to/firefox ./playwright-res -addr :8094 -nats nats://127.0.0.1:4222 -files-url http://127.0.0.1:8080
+# optional Chrome via chromedriver: -browser chrome -driver-url http://127.0.0.1:9515 -browser-binary /path/to/chrome
 ```
 
 Grant a browser session to an Agent with a role:

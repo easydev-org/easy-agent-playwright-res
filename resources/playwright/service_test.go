@@ -113,3 +113,8 @@ func TestSingleRoleFlowAndWatch(t *testing.T) {
 		t.Fatalf("close all failed: %+v", rp.Error)
 	}
 }
+
+func TestFFFirefoxLabel(t *testing.T) {
+	// placeholder to keep test file compiling; browser tests run in the pod
+	_ = NewFake
+}

@@ -1,5 +1,7 @@
 github.com/easydev-org/easy-agent-core v0.0.10 h1:DCRIdG/y1zNssA26gARuIMalE2K22KjSSm7EQ6EJMHQ=
 github.com/easydev-org/easy-agent-core v0.0.10/go.mod h1:HEDITUj+5pLbvXg/GAGXMvqWmven7nnfVDuOmQ8x6U4=
+github.com/gorilla/websocket v1.5.3 h1:saDtZ6Pbx/0u+bgYQ3q96pZgCzfhKXGPqt7kZ72aNNg=
+github.com/gorilla/websocket v1.5.3/go.mod h1:YR8l580nyteQvAITg2hZ9XVh4b55+EU/adAjf1fMHhE=
 github.com/klauspost/compress v1.18.0 h1:c/Cqfb0r+Yi+JtIEq73FWXVkRonBlf0CRNYc8Zttxdo=
 github.com/klauspost/compress v1.18.0/go.mod h1:2Pp+KzxcywXVXMr50+X0Q/Lsb43OQHYWRCY2AiWywWQ=
 github.com/nats-io/nats.go v1.39.1 h1:oTkfKBmz7W047vRxV762M67ZdXeOtUgvbBaNoQ+3PPk=

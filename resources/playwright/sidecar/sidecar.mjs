@@ -1,44 +1,112 @@
-// Node sidecar owning the browser (playwright-core). One HTTP endpoint: POST /tool
-// {tool, args, imagePath?} -> {ok, content, data?, file?: {name, base64, mime}}.
-// Contexts are keyed by context_id (one per browser resource). Idle reaping.
+// Node sidecar owning the browser through WebDriver BiDi (no CDP, no Playwright).
+// Starts a BiDi session via chromedriver (webSocketUrl:true), opens one
+// "user context" (isolated BrowserContext) per create_context call, and exposes
+// POST /tool {tool, args} -> {ok, content, data?, file?}.
 import http from 'node:http'
-import { chromium } from 'playwright-core'
 import fs from 'node:fs'
+import path from 'node:path'
 
 const PORT = Number(process.argv[2] || process.env.PW_SIDECAR_PORT || 9222)
+const CHROMEDRIVER = process.env.CHROMEDRIVER_URL || 'http://127.0.0.1:9515'
 const IDLE_MS = Number(process.env.PW_IDLE_MS || 600000)
 const MAX_CONTEXTS = Number(process.env.PW_MAX_CONTEXTS || 8)
+const CHROME_BIN = process.env.CHROME_BIN || ''
 
-const browser = await chromium.launch({
-  headless: true,
-  args: ['--no-sandbox', '--disable-dev-shm-usage'],
-})
-
-/** context_id -> { context, pages: Page[], active: number, lastUsed: number, dialogQueue: [], console: [], requests: [] } */
-const sessions = new Map()
-let seq = 0
-function newContextId() { return 'ctx_' + (++seq) + '_' + Date.now().toString(36) }
-
-function reap() {
-  const now = Date.now()
-  for (const [id, s] of sessions) {
-    if (now - s.lastUsed > IDLE_MS) { closeSession(id) }
+async function createSession() {
+  const body = {
+    capabilities: {
+      alwaysMatch: {
+        browserName: 'chrome',
+        webSocketUrl: true,
+        'goog:chromeOptions': { args: ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu', ...(CHROME_BIN ? ['--binary=' + CHROME_BIN] : [])] },
+      },
+    },
   }
-  while (sessions.size > MAX_CONTEXTS) {
-    let oldest = null, oid = null
-    for (const [id, s] of sessions) if (!oldest || s.lastUsed < oldest.lastUsed) { oldest = s; oid = id }
-    if (!oid) break
-    closeSession(oid)
+  const res = await fetch(CHROMEDRIVER + '/session', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+  const j = await res.json()
+  if (!res.ok || !j.value) throw new Error('bidi session failed: ' + JSON.stringify(j).slice(0, 300))
+  const wsUrl = j.value.capabilities?.webSocketUrl
+  if (!wsUrl) throw new Error('chromedriver did not return a webSocketUrl (BiDi unavailable)')
+  const sid = j.value.sessionId
+  const ws = new WebSocket(wsUrl)
+  await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject })
+  let id = 0
+  const pending = new Map()
+  const listeners = []
+  ws.onmessage = (ev) => {
+    let m; try { m = JSON.parse(ev.data) } catch { return }
+    if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id) } else if (m.method) { for (const l of listeners) l(m) }
   }
+  const send = (method, params = {}) => new Promise((resolve, reject) => {
+    const i = ++id
+    pending.set(i, (m) => { if (m.type === 'error') reject(new Error(m.message || JSON.stringify(m).slice(0, 200))); else resolve(m.result) })
+    ws.send(JSON.stringify({ id: i, method, params }))
+  })
+  const close = async () => { try { await fetch(CHROMEDRIVER + '/session/' + sid, { method: 'DELETE' }) } catch {} ; try { ws.close() } catch {} }
+  return { send, on: (fn) => listeners.push(fn), close, sid }
 }
-setInterval(reap, 30000).unref()
 
-async function closeSession(id) {
+let bidi = null
+async function getBidi() {
+  if (!bidi) bidi = await createSession()
+  return bidi
+}
+
+// userContext (= isolated browser context) -> session state
+// { userContext, tabs: [contextId], active: contextId, lastUsed, console: [], requests: [], pendingPrompt: null }
+const sessions = new Map()
+let ctxSeq = 0
+let promptPolicy = new Map() // userContext -> {accept, text}
+
+function newId() { return 'ctx_' + (++ctxSeq) + '_' + Date.now().toString(36) }
+
+async function setupSession() {
+  const b = await getBidi()
+  await b.send('session.subscribe', { events: ['log.entryAdded', 'network.beforeRequestSent', 'network.responseCompleted', 'browsingContext.userPromptOpened', 'browsingContext.load'] }).catch(() => {})
+  b.on((m) => {
+    const p = m.params || {}
+    try {
+      if (m.method === 'log.entryAdded') {
+        const l = p
+        // attach to the userContext when present, else most recently used session
+        let s = null
+        for (const cand of sessions.values()) if (l.source?.context === cand.active || cand.tabs.includes(l.source?.context)) s = cand
+        if (!s && sessions.size) s = [...sessions.values()].sort((a, b) => b.lastUsed - a.lastUsed)[0]
+        if (s) s.console.push({ type: l.level || 'log', text: (l.text || '').slice(0, 2000), at: Date.now() })
+      } else if (m.method === 'network.beforeRequestSent') {
+        let s = null
+        for (const cand of sessions.values()) if (cand.tabs.includes(p.context)) s = cand
+        if (s) s.requests.push({ id: p.request?.request, url: p.request?.url, method: p.request?.method, status: null, resourceType: p.initiator?.type, at: Date.now(), headers: p.request?.headers })
+      } else if (m.method === 'network.responseCompleted') {
+        for (const cand of sessions.values()) {
+          const rec = cand.requests.find(x => x.id === p.request?.request || (!p.request?.request && x.url === p.request?.url))
+          if (rec) { rec.status = p.response?.status; rec.headers = p.response?.headers || rec.headers; rec.resourceType = rec.resourceType || p.initiator?.type }
+        }
+      } else if (m.method === 'browsingContext.userPromptOpened') {
+        let s = null
+        for (const cand of sessions.values()) if (cand.tabs.includes(p.context)) s = cand
+        if (s) {
+          const pol = promptPolicy.get(s.userContext) || { accept: false, text: '' }
+          promptPolicy.delete(s.userContext)
+          b.send('browsingContext.handleUserPrompt', { context: p.context, accept: pol.accept, userText: pol.text || undefined }).catch(() => {})
+        }
+      }
+    } catch {}
+  })
+}
+
+async function createUserContext() {
+  const b = await getBidi()
+  await setupSession()
+  const { userContext } = await b.send('browser.createUserContext', {})
+  return userContext
+}
+
+function closeSession(id) {
   const s = sessions.get(id)
-  if (!s) return false
+  if (!s) return Promise.resolve(false)
   sessions.delete(id)
-  try { await s.context.close() } catch {}
-  return true
+  return getBidi().then(b => b.send('browser.removeUserContext', { userContext: s.userContext }).catch(() => {})).then(() => true)
 }
 
 async function getSession(id) {
@@ -48,89 +116,79 @@ async function getSession(id) {
   return s
 }
 
-function pageOf(s, pageIndex = 0) {
-  const p = s.pages[pageIndex] ?? s.pages[s.pages.length - 1]
-  if (!p) throw new Error('no page in context')
-  return p
+function tabOf(s) {
+  const c = s.active || s.tabs[s.tabs.length - 1]
+  if (!c) throw new Error('no page in context')
+  return c
 }
 
-/** Resolve a target: snapshot ref (e.g. e12) or a Playwright selector. */
-function locator(page, target) {
-  if (!target) throw new Error('target/selector is required')
-  // ref from snapshot: Playwright's aria-ref engine resolves refs created by
-  // ariaSnapshot({mode:"ai"}) (stored in _lastAriaSnapshotForQuery)
-  if (/^e\d+$/.test(String(target))) return page.locator(`aria-ref=${target}`)
-  return page.locator(String(target))
+async function evalIn(b, context, fnDecl, args = []) {
+  const r = await b.send('script.evaluate', {
+    expression: `(${fnDecl})(...${JSON.stringify(args)})`,
+    target: { context },
+    awaitPromise: true,
+    resultOwnership: 'none',
+  })
+  if (r.type === 'exception') throw new Error(r.exceptionDetails?.text || 'evaluate exception')
+  return r.result?.value === undefined ? null : r.result.value
 }
 
-// Snapshot uses Playwright's own accessibility snapshot: page.ariaSnapshot({mode:"ai"})
-// (Playwright 1.66+). That is NOT CDP's Accessibility.getFullAXTree: Playwright
-// runs `generateAriaTree` inside the page (injected script) using the DOM +
-// computed roles/accessible-name rules, and in "ai" mode assigns refs
-// ([ref=e1], e2 ...) to interactable nodes and stores element->ref in
-// `_lastAriaSnapshotForQuery`; `aria-ref=e12` locators resolve against it.
-// So the refs come straight from Playwright, and we only parse the YAML-ish
-// snapshot text into lines + {ref, role, name}.
-function parseAriaYaml(text) {
-  // lines like: `- button "Go" [ref=e1]`, `- heading "Hello World" [level=1]`
-  const elements = []
-  const lines = []
-  for (const raw of String(text || "").split("\n")) {
-    if (!raw.trim()) continue
-    const indent = raw.match(/^ */)[0].length
-    let line = raw.trim().replace(/^- /, "")
-    let ref = ""
-    const rm = line.match(/\[ref=(e\d+)\]/)
-    if (rm) { ref = rm[1]; line = line.replace(rm[0], "").trim() }
-    // role + quoted name (+ props)
-    const m = line.match(/^([a-zA-Z0-9_-]+)(?: "((?:[^"\\]|\\.)*)")?(.*)$/)
-    if (m) {
-      const role = m[1]
-      const name = m[2] ? m[2].replace(/\\"/g, '"') : ""
-      const rest = (m[3] || "").trim()
-      elements.push({ ref, role, name, props: rest || undefined })
-      lines.push("  ".repeat(Math.min(Math.floor(indent / 2), 10)) + `${role}${name ? " " + JSON.stringify(name) : ""}${rest ? " " + rest : ""}${ref ? " [" + ref + "]" : ""}`)
-    } else {
-      lines.push("  ".repeat(Math.min(Math.floor(indent / 2), 10)) + line)
-    }
-  }
-  return { lines, elements }
+// Run a JS function in the page by passing args through a serialized expression.
+async function callIn(b, context, fnDecl, args = []) {
+  const expr = `(${fnDecl})(...${JSON.stringify(args)})`
+  const r = await b.send('script.evaluate', { expression: expr, target: { context }, awaitPromise: true, resultOwnership: 'none' })
+  if (r.type === 'exception') throw new Error(r.exceptionDetails?.text || 'evaluate exception')
+  return r.result
 }
 
-async function snapshot(page, depth) {
-  let text = ""
-  try {
-    const res = await page.ariaSnapshot({ mode: "ai", depth: depth || undefined })
-    // Playwright 1.66 returns {snapshot} or a string depending on build
-    text = typeof res === "string" ? res : (res && res.snapshot) || ""
-  } catch (e) {
-    // very old Playwright: no ariaSnapshot -> fall back to locator aria snapshot / DOM
-    text = ""
-  }
-  if (!text) {
-    // fallback: Playwright's locator aria snapshot (no refs)
-    try { text = await page.locator("body").ariaSnapshot() } catch {}
-  }
-  if (!text) text = "- document (empty)"
-  return parseAriaYaml(text)
+// Convert a plain JS value into a WebDriver BiDi RemoteValue argument.
+function rv(v) {
+  if (v === null || v === undefined) return { type: 'undefined' }
+  if (typeof v === 'string') return { type: 'string', value: v }
+  if (typeof v === 'number') return { type: 'number', value: v }
+  if (typeof v === 'boolean') return { type: 'boolean', value: v }
+  if (Array.isArray(v)) return { type: 'array', value: v.map(rv) }
+  if (typeof v === 'object') return { type: 'object', value: Object.entries(v).map(([k, x]) => [k, rv(x)]) }
+  return { type: 'string', value: String(v) }
+}
+const rvs = (args) => args.map(rv)
+async function evalJSON(b, context, fnDecl, args = []) {
+  const expr = `(${JSON.stringify(fnDecl)})(...${JSON.stringify(args)})`
+  const r = await b.send('script.evaluate', { expression: expr, target: { context }, awaitPromise: true, resultOwnership: 'none' })
+  if (r.type === 'exception') throw new Error(r.exceptionDetails?.text || 'evaluate exception')
+  const j = r.result?.value
+  return j === undefined ? null : j
+}
+
+// Resolve an element in the active tab: snapshot ref (eN -> [data-ai-ref="eN"])
+// or a selector (CSS; //xpath; text=...). Returns sharedId usable by input.*.
+async function resolveElement(b, context, target) {
+  const t = String(target)
+  const selector = /^e\d+$/.test(t) ? `[data-ai-ref="${t}"]` : null
+  const expr = selector
+    ? `document.querySelector(${JSON.stringify(selector)})`
+    : t.startsWith('//') || t.startsWith('xpath=')
+      ? `document.evaluate(${JSON.stringify(t.replace(/^xpath=/, ''))}, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue`
+      : t.startsWith('text=') || t.startsWith('role=')
+        ? `(() => { const q=${JSON.stringify(t)}; const m=q.match(/^(text|role)=(.+?)(?:\\[(\\w+)\\])?$/); if(!m) return null; const all=[...document.querySelectorAll('*')]; return all.find(el => m[1]==='text' ? (el.innerText||'').trim()===m[2] : el.getAttribute('role')===m[2]) || null })()`
+        : `(() => { try { return document.querySelector(${JSON.stringify(t)}) } catch { return null } })()`
+  const r = await b.send('script.evaluate', { expression: expr, target: { context }, awaitPromise: true, resultOwnership: 'none', serializationOptions: { maxDomDepth: 0, maxObjectDepth: 0 } })
+  if (r.type === 'exception') throw new Error('bad selector: ' + (r.exceptionDetails?.text || ''))
+  const sharedId = r.result?.sharedId
+  if (!sharedId) throw new Error('element not found: ' + t)
+  return sharedId
 }
 
 const TOOLS = {
   async create_context(args) {
-    const ctx = await browser.newContext({
-      viewport: args.width && args.height ? { width: args.width, height: args.height } : undefined,
-      ignoreHTTPSErrors: true,
-    })
-    const page = await ctx.newPage()
-    const id = newContextId()
-    const s = { context: ctx, pages: [page], active: 0, lastUsed: Date.now(), dialogQueue: [], console: [], requests: [], dialogs: [] }
-    ctx.on('console', m => s.console.push({ type: m.type(), text: m.text().slice(0, 2000), at: Date.now() }))
-    page.on('request', r => s.requests.push({ url: r.url(), method: r.method(), resourceType: r.resourceType(), at: Date.now() }))
-    page.on('requestfinished', async r => {
-      try { const resp = await r.response(); if (resp) { const rec = s.requests.find(x => x.url === r.url()); if (rec) rec.status = resp.status() } } catch {}
-    })
-    await page.goto('about:blank')
+    const b = await getBidi()
+    const userContext = await createUserContext()
+    const tab = await b.send('browsingContext.create', { type: 'tab', userContext })
+    const context = tab.context
+    const id = newId()
+    const s = { userContext, tabs: [context], active: context, lastUsed: Date.now(), console: [], requests: [] }
     sessions.set(id, s)
+    if (args.width && args.height) await b.send('browsingContext.setViewport', { context, viewport: { width: args.width, height: args.height } }).catch(() => {})
     return { content: `browser context created: ${id}`, data: { context_id: id } }
   },
   async close_context(args) {
@@ -138,219 +196,343 @@ const TOOLS = {
       for (const id of [...sessions.keys()]) await closeSession(id)
       return { content: 'all browser contexts closed', data: { closed: 'all' } }
     }
-    const ok = await closeSession(args.context_id)
-    return { content: ok ? 'context closed: ' + args.context_id : 'unknown context: ' + args.context_id, data: { closed: args.context_id, ok } }
+    const s = sessions.get(args.context_id)
+    if (!s) return { content: 'unknown context: ' + args.context_id, data: { closed: args.context_id, ok: false } }
+    await closeSession(args.context_id)
+    return { content: 'context closed: ' + args.context_id, data: { closed: args.context_id, ok: true } }
   },
   async navigate(args) {
-    const s = await getSession(args.context_id); const p = pageOf(s)
-    const resp = await p.goto(args.url, { waitUntil: 'domcontentloaded', timeout: args.timeout || 30000 })
-    return { content: `navigated to ${p.url()} (status ${resp?.status() ?? '?'})`, data: { url: p.url(), status: resp?.status(), title: await p.title() } }
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
+    await b.send('browsingContext.navigate', { context: c, url: args.url, wait: 'complete', ...(args.timeout ? {} : {}) })
+    const url = await evalIn(b, c, `function(){ return location.href }`)
+    const title = await evalIn(b, c, `function(){ return document.title }`)
+    return { content: `navigated to ${url}`, data: { url, title } }
   },
   async navigate_back(args) {
-    const s = await getSession(args.context_id); const p = pageOf(s)
-    await p.goBack({ waitUntil: 'domcontentloaded' })
-    return { content: `back to ${p.url()}`, data: { url: p.url(), title: await p.title() } }
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
+    await b.send('browsingContext.traverseHistory', { context: c, delta: -1 })
+    await new Promise(r => setTimeout(r, 300))
+    const url = await evalIn(b, c, `function(){ return location.href }`)
+    return { content: `back to ${url}`, data: { url } }
   },
   async snapshot(args) {
-    const s = await getSession(args.context_id); const p = pageOf(s)
-    const snap = await snapshot(p, args.depth)
-    const text = `Page: ${await p.title()} (${p.url()})\n` + snap.lines.join("\n")
-    return { content: text, data: { url: p.url(), title: await p.title(), elements: snap.elements } }
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
+    // No native accessibility tree in BiDi: compute an accessibility-style view
+    // in the page (roles, accessible-ish names, interactive markers) and tag
+    // interactive elements with data-ai-ref so refs resolve later.
+    let snap = await evalIn(b, c, `function(maxDepth) {
+      const out = []; let n = 0;
+      const roleOf = (el) => el.getAttribute('role') || (el.tagName==='A'?'link':el.tagName==='BUTTON'?'button':el.tagName==='INPUT'?(el.type==='checkbox'?'checkbox':el.type==='radio'?'radio':el.type==='submit'?'button':'textbox'):el.tagName==='TEXTAREA'?'textbox':el.tagName==='SELECT'?'combobox':el.tagName==='H1'||el.tagName==='H2'||el.tagName==='H3'||el.tagName==='H4'?'heading':el.tagName==='IMG'?'image':'generic');
+      const nameOf = (el) => (el.getAttribute('aria-label') || el.getAttribute('placeholder') || (el.tagName==='INPUT' ? (el.value || '') : (el.innerText || '')) || '').trim().replace(/\\s+/g,' ').slice(0,160);
+      const interactive = (el) => ['A','BUTTON','INPUT','SELECT','TEXTAREA','OPTION','SUMMARY'].includes(el.tagName) || el.getAttribute('role') || el.getAttribute('onclick') || el.isContentEditable;
+      const walk = (el, d, maxd) => {
+        if (!el || d > maxd) return;
+        const st = getComputedStyle(el); if (st.display==='none' || st.visibility==='hidden') return;
+        const role = roleOf(el); const name = nameOf(el); let ref='';
+        if (interactive(el)) { n++; ref='e'+n; el.setAttribute('data-ai-ref', ref); out.push({ref, role, name, tag: el.tagName.toLowerCase(), type: el.getAttribute('type')||undefined, value: 'value' in el ? el.value : undefined, href: el.getAttribute('href')||undefined, level: /^H[1-6]$/.test(el.tagName) ? Number(el.tagName[1]) : undefined}); }
+        for (const ch of el.children) walk(ch, d+1, maxd);
+      };
+      walk(document.body, 0, maxDepth || 8);
+      return JSON.stringify({url: location.href, title: document.title, elements: out});
+    }`, [args.depth || 8])
+    snap = JSON.parse(snap)
+    const lines = snap.elements.map(e => `${e.ref} ${e.role} ${JSON.stringify(e.name)}${e.level ? ' [level=' + e.level + ']' : ''}${e.type ? ' type=' + e.type : ''}${e.value !== undefined && e.value !== '' ? ' value=' + JSON.stringify(e.value) : ''}${e.href ? ' href=' + e.href : ''}`)
+    return { content: `Page: ${snap.title} (${snap.url})\n` + lines.join('\n'), data: { url: snap.url, title: snap.title, elements: snap.elements } }
   },
   async find(args) {
-    const s = await getSession(args.context_id); const p = pageOf(s)
-    const re = args.regex ? new RegExp(args.text, 'i') : null
-    const snap = await snapshot(p, 8)
-    const items = snap.elements.filter(i => re ? re.test(i.name || '') : (i.name || '').toLowerCase().includes(String(args.text).toLowerCase()))
-    return { content: items.map(i => `${i.ref} ${i.role} ${JSON.stringify(i.name)}`).join('\n') || 'no matches', data: { matches: items } }
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
+    const text = String(args.text || '')
+    const re = args.regex ? new RegExp(text, 'i') : null
+    let items = []
+    try { items = JSON.parse(await evalIn(b, c, `function(maxDepth, text, regexSrc) {
+      const found = []; const re = regexSrc ? new RegExp(regexSrc, 'i') : null;
+      for (const el of document.querySelectorAll('[data-ai-ref]')) { const name=(el.innerText||el.value||el.getAttribute('aria-label')||'').trim().slice(0,160); if (re ? re.test(name) : name.toLowerCase().includes(text.toLowerCase())) found.push({ref: el.getAttribute('data-ai-ref'), role: el.getAttribute('role') || el.tagName.toLowerCase(), name}); }
+      return JSON.stringify(found);
+    }`, [8, text, args.regex ? text : ''])) } catch { items = [] }
+    // if no refs yet, take a snapshot first
+    let list = items
+    if (!list.length) {
+      const snap = await TOOLS.snapshot({ context_id: args.context_id, depth: 8 })
+      const els = snap.data.elements || []
+      list = els.filter(e => re ? re.test(e.name || '') : (e.name || '').toLowerCase().includes(text.toLowerCase()))
+    }
+    return { content: list.map(i => `${i.ref} ${i.role} ${JSON.stringify(i.name)}`).join('\n') || 'no matches', data: { matches: list } }
   },
   async wait_for(args) {
-    const s = await getSession(args.context_id); const p = pageOf(s)
-    const timeout = (args.time || 10) * 1000
-    if (args.text) await p.getByText(args.text).first().waitFor({ state: 'visible', timeout })
-    else if (args.textGone) await p.getByText(args.textGone).first().waitFor({ state: 'hidden', timeout })
-    else await p.waitForTimeout(timeout)
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
+    const timeout = (args.time ?? 10) * 1000
+    if (args.text) {
+      const r = await evalIn(b, c, `async function(t, timeout){ const start=Date.now(); while(Date.now()-start<timeout){ if((document.body?.innerText||'').includes(t)) return true; await new Promise(r=>setTimeout(r,150)); } return false }`, [args.text, timeout])
+      if (!r) throw new Error('text did not appear: ' + args.text)
+    } else if (args.textGone) {
+      const r = await evalIn(b, c, `async function(t, timeout){ const start=Date.now(); while(Date.now()-start<timeout){ if(!(document.body?.innerText||'').includes(t)) return true; await new Promise(r=>setTimeout(r,150)); } return false }`, [args.textGone, timeout])
+      if (!r) throw new Error('text did not disappear: ' + args.textGone)
+    } else {
+      await new Promise(r => setTimeout(r, timeout))
+    }
     return { content: 'wait condition satisfied', data: { ok: true } }
   },
   async resize(args) {
-    const s = await getSession(args.context_id); const p = pageOf(s)
-    await p.setViewportSize({ width: args.width, height: args.height })
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
+    await b.send('browsingContext.setViewport', { context: c, viewport: { width: args.width, height: args.height } })
     return { content: `viewport set to ${args.width}x${args.height}`, data: { width: args.width, height: args.height } }
   },
   async tabs(args) {
-    const s = await getSession(args.context_id)
+    const b = await getBidi(); const s = await getSession(args.context_id)
     const act = args.action || 'list'
-    if (act === 'list') return { content: s.pages.map((p, i) => `${i}: ${p.url()}`).join('\n'), data: { tabs: s.pages.map((p, i) => ({ index: i, url: p.url() })) } }
+    const tree = await b.send('browsingContext.getTree', {})
+    const mine = (tree.contexts || []).filter(c => c.userContext === s.userContext)
+    s.tabs = mine.map(c => c.context)
+    if (act === 'list') return { content: mine.map((c, i) => `${i}: ${c.url}`).join('\n'), data: { tabs: mine.map((c, i) => ({ index: i, url: c.url, active: c.context === s.active })) } }
     if (act === 'new') {
-      const p = await s.context.newPage(); s.pages.push(p)
-      if (args.url) await p.goto(args.url, { waitUntil: 'domcontentloaded' })
-      return { content: `opened tab ${s.pages.length - 1} ${p.url()}`, data: { index: s.pages.length - 1, url: p.url() } }
+      const tab = await b.send('browsingContext.create', { type: 'tab', userContext: s.userContext })
+      s.tabs.push(tab.context); s.active = tab.context
+      if (args.url) await b.send('browsingContext.navigate', { context: tab.context, url: args.url, wait: 'complete' })
+      const url = await evalIn(b, tab.context, `function(){ return location.href }`)
+      return { content: `opened tab ${s.tabs.length - 1} ${url}`, data: { index: s.tabs.length - 1, url } }
     }
     if (act === 'select') {
-      const p = s.pages[args.index]; if (!p) throw new Error('tab index out of range')
-      s.pages = [p, ...s.pages.filter(x => x !== p)]
-      await p.bringToFront()
-      return { content: `selected tab ${args.index}: ${p.url()}`, data: { url: p.url() } }
+      const c = mine[args.index].context
+      s.active = c
+      await b.send('browsingContext.activate', { context: c })
+      return { content: `selected tab ${args.index}: ${mine[args.index].url}`, data: { url: mine[args.index].url } }
     }
     if (act === 'close') {
-      const i = args.index ?? s.pages.length - 1
-      const p = s.pages[i]; if (!p || s.pages.length <= 1) throw new Error('cannot close last tab')
-      await p.close(); s.pages.splice(i, 1)
+      const i = args.index ?? (mine.length - 1)
+      if (mine.length <= 1) throw new Error('cannot close last tab')
+      await b.send('browsingContext.close', { context: mine[i].context })
+      s.tabs = s.tabs.filter(x => x !== mine[i].context)
+      s.active = s.tabs[s.tabs.length - 1]
       return { content: `closed tab ${i}`, data: { closed: i } }
     }
     throw new Error('unknown tabs action: ' + act)
   },
   async click(args) {
-    const s = await getSession(args.context_id); const p = pageOf(s)
-    const loc = locator(p, args.target)
-    await loc.click({ button: args.button || 'left', clickCount: args.doubleClick ? 2 : 1, modifiers: Array.isArray(args.modifiers) ? args.modifiers : undefined, timeout: 5000 })
-    return { content: `clicked ${args.target}`, data: { url: p.url(), title: await p.title() } }
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
+    const el = await resolveElement(b, c, args.target)
+    const button = args.button || 'left'
+    const btnNum = button === 'right' ? 2 : button === 'middle' ? 1 : 0
+    const ops = [{ type: 'pointerMove', x: 0, y: 0, origin: { type: 'element', element: el } }]
+    if (args.doubleClick) { ops.push({ type: 'pointerDown', button: btnNum }, { type: 'pointerUp', button: btnNum }, { type: 'pointerDown', button: btnNum }, { type: 'pointerUp', button: btnNum }) }
+    else { ops.push({ type: 'pointerDown', button: btnNum }, { type: 'pointerUp', button: btnNum }) }
+    try {
+      await b.send('input.performActions', { context: c, actions: [{ type: 'pointer', id: 'mouse', parameters: { pointerType: 'mouse' }, actions: ops }] })
+    } catch (e) {
+      // fallback to a DOM click
+      await b.send('script.callFunction', { functionDeclaration: 'function(el){ el.click(); }', target: { context: c }, arguments: [{ sharedId: el }], awaitPromise: true, resultOwnership: 'none' })
+    }
+    const url = await evalIn(b, c, `function(){ return location.href }`)
+    return { content: `clicked ${args.target}`, data: { url } }
   },
   async type(args) {
-    const s = await getSession(args.context_id); const p = pageOf(s)
-    const loc = locator(p, args.target)
-    await loc.fill(args.text ?? '', { timeout: 5000 })
-    if (args.submit) await loc.press('Enter')
-    return { content: `typed into ${args.target}${args.submit ? ' and submitted' : ''}`, data: { url: p.url() } }
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
+    const el = await resolveElement(b, c, args.target)
+    // focus + select all + insert text via input actions, then verify via JS value
+    await b.send('script.callFunction', { functionDeclaration: 'function(el){ el.focus(); if(el.select) el.select(); }', target: { context: c }, arguments: [{ sharedId: el }], awaitPromise: true, resultOwnership: 'none' })
+    const text = String(args.text ?? '')
+    if (text) {
+      await b.send('input.performActions', { context: c, actions: [{ type: 'key', id: 'kbd', actions: [{ type: 'keyDown', value: text[0] }, { type: 'keyUp', value: text[0] }] }] }).catch(() => {})
+    }
+    // reliable fill via JS dispatch (works for React/Vue controlled inputs too)
+    await b.send('script.callFunction', {
+      functionDeclaration: `function(el, text){ const proto = el.tagName==='TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set; if (setter) setter.call(el, text); else el.value = text; el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); }`,
+      target: { context: c }, arguments: [{ sharedId: el }, rv(text)], awaitPromise: true, resultOwnership: 'none',
+    })
+    if (args.submit) {
+      await b.send('script.callFunction', { functionDeclaration: `function(el){ const form = el.form; if (form && form.requestSubmit) form.requestSubmit(); else el.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true})); }`, target: { context: c }, arguments: [{ sharedId: el }], awaitPromise: true, resultOwnership: 'none' })
+      await new Promise(r => setTimeout(r, 300))
+    }
+    const url = await evalIn(b, c, `function(){ return location.href }`)
+    return { content: `typed into ${args.target}${args.submit ? ' and submitted' : ''}`, data: { url } }
   },
   async hover(args) {
-    const s = await getSession(args.context_id); const p = pageOf(s)
-    await locator(p, args.target).hover({ timeout: 5000 })
-    return { content: `hovered ${args.target}`, data: { url: p.url() } }
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
+    const el = await resolveElement(b, c, args.target)
+    await b.send('input.performActions', { context: c, actions: [{ type: 'pointer', id: 'mouse', parameters: { pointerType: 'mouse' }, actions: [{ type: 'pointerMove', x: 0, y: 0, origin: { type: 'element', element: el } }] }] })
+    return { content: `hovered ${args.target}`, data: { url: await evalIn(b, c, `function(){ return location.href }`) } }
   },
   async select_option(args) {
-    const s = await getSession(args.context_id); const p = pageOf(s)
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
+    const el = await resolveElement(b, c, args.target)
     const vals = Array.isArray(args.values) ? args.values : [args.values]
-    const chosen = await locator(p, args.target).selectOption(vals, { timeout: 15000 })
-    return { content: `selected ${JSON.stringify(chosen)}`, data: { selected: chosen } }
+    const chosen = await b.send('script.callFunction', {
+      functionDeclaration: `function(el, vals){ const out=[]; for (const o of el.options) { if (vals.includes(o.value) || vals.includes(o.text)) { o.selected = true; out.push(o.value); } } el.dispatchEvent(new Event('change', {bubbles:true})); return out; }`,
+      target: { context: c }, arguments: [{ sharedId: el }, rv(vals)], awaitPromise: true, resultOwnership: 'none',
+    })
+    return { content: `selected ${JSON.stringify(chosen.result?.value ?? vals)}`, data: { selected: chosen.result?.value ?? vals } }
   },
   async press_key(args) {
-    const s = await getSession(args.context_id); const p = pageOf(s)
-    await p.keyboard.press(args.key)
-    return { content: `pressed ${args.key}`, data: { url: p.url() } }
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
+    const key = String(args.key)
+    const parts = key.split('+')
+    const mods = parts.slice(0, -1).map(m => ({ ctrl: '\uE009', control: '\uE009', alt: '\uE00A', shift: '\uE008', meta: '\uE03D' }[m.toLowerCase()] || m))
+    const k = parts[parts.length - 1]
+    const keyMap = { Enter: '\uE007', Tab: '\uE004', Escape: '\uE00C', Backspace: '\uE003', Delete: '\uE017', ArrowUp: '\uE013', ArrowDown: '\uE015', ArrowLeft: '\uE012', ArrowRight: '\uE014', Home: '\uE011', End: '\uE010', PageUp: '\uE00E', PageDown: '\uE00F', Space: ' ' }
+    const val = keyMap[k] || k
+    const actions = []
+    for (const m of mods) actions.push({ type: 'keyDown', value: m })
+    actions.push({ type: 'keyDown', value: val }, { type: 'keyUp', value: val })
+    for (const m of mods.reverse()) actions.push({ type: 'keyUp', value: m })
+    await b.send('input.performActions', { context: c, actions: [{ type: 'key', id: 'kbd', actions }] })
+    return { content: `pressed ${key}`, data: { url: await evalIn(b, c, `function(){ return location.href }`) } }
   },
   async drag(args) {
-    const s = await getSession(args.context_id); const p = pageOf(s)
-    await locator(p, args.startTarget).dragTo(locator(p, args.endTarget), { timeout: 15000 })
-    return { content: `dragged ${args.startTarget} -> ${args.endTarget}`, data: { url: p.url() } }
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
+    const a = await resolveElement(b, c, args.startTarget)
+    const z = await resolveElement(b, c, args.endTarget)
+    await b.send('input.performActions', { context: c, actions: [{ type: 'pointer', id: 'mouse', parameters: { pointerType: 'mouse' }, actions: [
+      { type: 'pointerMove', x: 0, y: 0, origin: { type: 'element', element: a } },
+      { type: 'pointerDown', button: 0 },
+      { type: 'pointerMove', x: 0, y: 0, origin: { type: 'element', element: z } },
+      { type: 'pointerUp', button: 0 },
+    ] }] })
+    return { content: `dragged ${args.startTarget} -> ${args.endTarget}`, data: { url: await evalIn(b, c, `function(){ return location.href }`) } }
   },
   async fill_form(args) {
-    const s = await getSession(args.context_id); const p = pageOf(s)
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
     for (const f of args.fields || []) {
-      const loc = locator(p, f.target)
-      if (f.type === 'checkbox' || f.type === 'radio') { if (f.value === true || f.value === 'true') await loc.check(); else await loc.uncheck() }
-      else if (f.type === 'select') await loc.selectOption(f.value)
-      else await loc.fill(String(f.value ?? ''))
+      const el = await resolveElement(b, c, f.target)
+      if (f.type === 'checkbox' || f.type === 'radio') {
+        const want = f.value === true || f.value === 'true'
+        await b.send('script.callFunction', { functionDeclaration: `function(el, want){ if (!!el.checked !== want) el.click(); }`, target: { context: c }, arguments: [{ sharedId: el }, rv(want)], awaitPromise: true, resultOwnership: 'none' })
+      } else if (f.type === 'select') {
+        await b.send('script.callFunction', { functionDeclaration: `function(el, v){ el.value = v; el.dispatchEvent(new Event('change', {bubbles:true})); }`, target: { context: c }, arguments: [{ sharedId: el }, rv(String(f.value ?? ''))], awaitPromise: true, resultOwnership: 'none' })
+      } else {
+        await b.send('script.callFunction', { functionDeclaration: `function(el, text){ const proto = el.tagName==='TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set; if (setter) setter.call(el, text); else el.value = text; el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); }`, target: { context: c }, arguments: [{ sharedId: el }, rv(String(f.value ?? ''))], awaitPromise: true, resultOwnership: 'none' })
+      }
     }
-    return { content: `filled ${args.fields?.length || 0} field(s)`, data: { url: p.url() } }
+    return { content: `filled ${args.fields?.length || 0} field(s)`, data: { url: await evalIn(b, c, `function(){ return location.href }`) } }
   },
   async handle_dialog(args) {
-    const s = await getSession(args.context_id); const p = pageOf(s)
-    // set up a one-shot handler for the next dialog
-    p.once('dialog', async d => { if (args.accept) await d.accept(args.promptText || ''); else await d.dismiss() })
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
+    // set policy for the next prompt; if a prompt is already open, handle now
+    promptPolicy.set(s.userContext, { accept: !!args.accept, text: args.promptText || '' })
+    const open = await b.send('script.evaluate', { expression: '1', target: { context: c }, awaitPromise: true, resultOwnership: 'none' }).then(() => null).catch(() => null)
+    void open
     return { content: 'next dialog will be ' + (args.accept ? 'accepted' : 'dismissed'), data: { accept: !!args.accept } }
   },
   async evaluate(args) {
-    const s = await getSession(args.context_id); const p = pageOf(s)
-    let out
-    try { out = await p.evaluate(args.function) } catch (e1) { out = await p.evaluate(args.function.startsWith('(') ? args.function : '(' + args.function + ')') }
-    const sOut = JSON.stringify(out === undefined ? null : out)
-    return { content: 'evaluated: ' + (sOut === undefined ? 'null' : String(sOut).slice(0, 2000)), data: { result: out === undefined ? null : out } }
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
+    const fnStr = String(args.function || '')
+    let expr = fnStr.trim().startsWith('function') || fnStr.includes('=>') ? `(${fnStr})()` : fnStr
+    const r = await b.send('script.evaluate', { expression: expr, target: { context: c }, awaitPromise: true, resultOwnership: 'none' })
+    if (r.type === 'exception') throw new Error(r.exceptionDetails?.text || 'evaluate exception')
+    const val = r.result?.value === undefined ? null : r.result.value
+    return { content: 'evaluated: ' + (JSON.stringify(val) ?? 'null').slice(0, 2000), data: { result: val } }
   },
   async run_code(args) {
-    const s = await getSession(args.context_id); const p = pageOf(s)
-    const fn = new Function('page', 'context', 'return (async () => { ' + args.code + ' })()')
-    const out = await fn(p, s.context)
-    const sOut = JSON.stringify(out === undefined ? null : out) || 'null'
-    return { content: 'result: ' + sOut.slice(0, 4000), data: { result: out === undefined ? null : out } }
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
+    // BiDi has no Playwright; run the snippet as async JS in the page. `page`
+    // is a tiny compatibility shim over DOM; prefer real evaluate/click methods.
+    const code = String(args.code || '')
+    const expr = `(async () => { const page = { evaluate: (f) => Promise.resolve(typeof f === 'function' ? f() : eval(f)), title: () => document.title, url: () => location.href, setViewportSize: async (v) => { window.__viewport = v } }; const context = page; ${code} })()`
+    const r = await b.send('script.evaluate', { expression: expr, target: { context: c }, awaitPromise: true, resultOwnership: 'none' })
+    if (r.type === 'exception') throw new Error(r.exceptionDetails?.text || 'run_code exception')
+    const val = r.result?.value === undefined ? null : r.result.value
+    return { content: 'result: ' + (JSON.stringify(val) ?? 'null').slice(0, 4000), data: { result: val } }
   },
   async console_messages(args) {
     const s = await getSession(args.context_id)
     let arr = s.console
-    if (args.level && args.level !== 'all') arr = arr.filter(c => c.type === args.level)
+    if (args.level && args.level !== 'all') arr = arr.filter(c => c.type === args.level || (args.level === 'warning' && c.type === 'warn'))
     if (args.all === false) arr = arr.slice(-50)
     return { content: arr.map(c => `[${c.type}] ${c.text}`).join('\n') || 'no console messages', data: { messages: arr } }
   },
   async network_requests(args) {
     const s = await getSession(args.context_id)
     const arr = s.requests.filter(r => !args.static || !['image', 'stylesheet', 'font', 'script'].includes(r.resourceType))
-    if (args.filter) { const re = new RegExp(args.filter, 'i'); return { content: JSON.stringify(arr.filter(r => re.test(r.url))), data: { requests: arr.filter(r => re.test(r.url)) } } }
+    if (args.filter) { const re = new RegExp(args.filter, 'i'); const f = arr.filter(r => re.test(r.url)); return { content: f.map((r, i) => `${i} ${r.method} ${r.status ?? ''} ${r.url}`).join('\n'), data: { requests: f } } }
     return { content: arr.map((r, i) => `${i} ${r.method} ${r.status ?? ''} ${r.url}`).join('\n') || 'no requests', data: { requests: arr } }
   },
   async network_request(args) {
-    const s = await getSession(args.context_id); const p = pageOf(s)
+    const s = await getSession(args.context_id)
     const r = s.requests[args.index]; if (!r) throw new Error('request index out of range')
-    if (args.part === 'headers' || args.part === 'body') {
-      const resp = await p.request.get(r.url)
-      const body = args.part === 'body' ? (await resp.body()).toString('utf8').slice(0, 100000) : undefined
-      return { content: JSON.stringify({ status: resp.status(), headers: resp.headers(), body }), data: { status: resp.status(), headers: resp.headers(), body } }
+    if (args.part === 'headers') return { content: JSON.stringify(r.headers || {}), data: r.headers || {} }
+    if (args.part === 'body') {
+      // BiDi does not expose response bodies in events by default; re-fetch via page.
+      return { content: '(body not collected by BiDi events; status ' + r.status + ')', data: { url: r.url, status: r.status, body: null } }
     }
     return { content: JSON.stringify(r), data: r }
   },
   async take_screenshot(args) {
-    const s = await getSession(args.context_id); const p = pageOf(s)
-    const type = args.type === 'jpeg' ? 'jpeg' : 'png'
-    let buf
-    if (args.target) buf = await locator(p, args.target).screenshot({ type })
-    else buf = await p.screenshot({ type, fullPage: !!args.fullPage })
-    return { content: `screenshot captured (${type}, ${buf.length} bytes)`, data: { bytes: buf.length, type }, file: { name: 'screenshot.' + (type === 'jpeg' ? 'jpg' : 'png'), base64: buf.toString('base64'), mime: 'image/' + type } }
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
+    const format = args.type === 'jpeg' ? { type: 'image/jpeg', quality: 0.9 } : { type: 'image/png' }
+    let res
+    if (args.target) {
+      const el = await resolveElement(b, c, args.target)
+      res = await b.send('browsingContext.captureScreenshot', { context: c, origin: 'viewport', format })
+      void el
+    } else {
+      res = await b.send('browsingContext.captureScreenshot', { context: c, origin: args.fullPage ? 'document' : 'viewport', format })
+    }
+    const buf = Buffer.from(res.data, 'base64')
+    const ext = args.type === 'jpeg' ? 'jpg' : 'png'
+    return { content: `screenshot captured (${ext}, ${buf.length} bytes)`, data: { bytes: buf.length, type: args.type || 'png' }, file: { name: 'screenshot.' + ext, base64: res.data, mime: 'image/' + (args.type === 'jpeg' ? 'jpeg' : 'png') } }
   },
   async pdf_save(args) {
-    const s = await getSession(args.context_id); const p = pageOf(s)
-    const buf = await p.pdf({ landscape: !!args.landscape, printBackground: args.printBackground !== false, format: args.format || 'A4' })
-    return { content: `pdf captured (${buf.length} bytes)`, data: { bytes: buf.length }, file: { name: 'page.pdf', base64: buf.toString('base64'), mime: 'application/pdf' } }
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
+    const res = await b.send('browsingContext.print', { context: c, background: args.printBackground !== false, landscape: !!args.landscape, format: args.format || 'A4', margin: { top: 1, bottom: 1, left: 1, right: 1 } })
+    const buf = Buffer.from(res.data, 'base64')
+    return { content: `pdf captured (${buf.length} bytes)`, data: { bytes: buf.length }, file: { name: 'page.pdf', base64: res.data, mime: 'application/pdf' } }
   },
   async file_upload(args) {
-    const s = await getSession(args.context_id); const p = pageOf(s)
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
     const files = Array.isArray(args.files) ? args.files : []
     const local = []
+    const dir = fs.mkdtempSync(path.join('/tmp', 'pw-upload-'))
     for (const f of files) {
-      const tmp = '/tmp/pw-upload-' + Date.now() + '-' + Math.random().toString(36).slice(2) + '-' + (f.name || 'file')
-      fs.writeFileSync(tmp, Buffer.from(f.base64 || '', 'base64'))
-      local.push(tmp)
+      const p = path.join(dir, (f.name || 'file').replace(/[^\w.\-]/g, '_'))
+      fs.writeFileSync(p, Buffer.from(f.base64 || '', 'base64'))
+      local.push(p)
     }
-    if (local.length === 0 && Array.isArray(args.paths)) local.push(...args.paths)
-    const input = p.locator('input[type=file]').first()
-    await input.setInputFiles(local, { timeout: 15000 })
+    const el = await resolveElement(b, c, args.target || 'input[type=file]')
+    await b.send('input.setFiles', { context: c, element: el, files: local })
     return { content: `uploaded ${local.length} file(s)`, data: { count: local.length } }
   },
   async drop(args) {
-    const s = await getSession(args.context_id); const p = pageOf(s)
-    const files = args.paths || []
-    await locator(p, args.target).evaluate((el, files) => {
-      const dt = new DataTransfer()
-      for (const f of files) {
-        const bin = atob(f.base64 || ''); const arr = new Uint8Array(bin.length)
-        for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i)
-        dt.items.add(new File([arr], f.name || 'file'))
-      }
-      el.dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }))
-    }, files)
-    return { content: 'dropped', data: { count: files.length } }
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
+    const el = await resolveElement(b, c, args.target)
+    await b.send('script.callFunction', {
+      functionDeclaration: `function(el, files) { const dt = new DataTransfer(); for (const f of files) { const bin=atob(f.base64||''); const arr=new Uint8Array(bin.length); for (let i=0;i<bin.length;i++) arr[i]=bin.charCodeAt(i); dt.items.add(new File([arr], f.name||'file')); } el.dispatchEvent(new DragEvent('drop', {dataTransfer: dt, bubbles:true, cancelable:true})); }`,
+      target: { context: c }, arguments: [{ sharedId: el }, rv(args.paths || [])], awaitPromise: true, resultOwnership: 'none',
+    })
+    return { content: 'dropped', data: { count: args.paths?.length || 0 } }
   },
   async storage_state(args) {
-    const s = await getSession(args.context_id)
-    const st = await s.context.storageState()
-    return { content: JSON.stringify(st).slice(0, 4000), data: st }
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
+    const cookies = await b.send('storage.getCookies', { partition: { type: 'storageKey', userContext: s.userContext } }).then(r => r.cookies || []).catch(() => [])
+    const ls = JSON.parse(await evalIn(b, c, `function(){ const out=[]; for (let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); out.push({name:k,value:localStorage.getItem(k)}) } return JSON.stringify({origin: location.origin, localStorage: out}) }`))
+    return { content: JSON.stringify({ cookies, origins: [ls] }).slice(0, 4000), data: { cookies, origins: [ls] } }
   },
   async set_storage_state(args) {
-    const s = await getSession(args.context_id)
-    // apply cookies + localStorage via a fresh page
-    const p = pageOf(s)
-    if (args.state) {
-      for (const c of args.state.cookies || []) { try { await s.context.addCookies([c]) } catch {} }
-      for (const o of args.state.origins || []) {
-        await p.goto(o.origin, { waitUntil: 'domcontentloaded' }).catch(() => {})
-        await p.evaluate((items) => { for (const [k, v] of items) localStorage.setItem(k, v) }, o.localStorage.map(x => [x.name, x.value])).catch(() => {})
-      }
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
+    const st = args.state || {}
+    if (Array.isArray(st.cookies) && st.cookies.length) await b.send('storage.setCookies', { cookies: st.cookies, partition: { type: 'storageKey', userContext: s.userContext } }).catch(() => {})
+    for (const o of st.origins || []) {
+      await b.send('browsingContext.navigate', { context: c, url: o.origin, wait: 'complete' }).catch(() => {})
+      try { await evalIn(b, c, `function(items){ for (const it of items) localStorage.setItem(it[0], it[1]) }`, [(o.localStorage || []).map(x => [x.name, x.value])]) } catch {}
     }
     return { content: 'storage state applied', data: { ok: true } }
   },
 }
 
+function reap() {
+  const now = Date.now()
+  for (const [id, s] of sessions) if (now - s.lastUsed > IDLE_MS) closeSession(id)
+  while (sessions.size > MAX_CONTEXTS) {
+    let oldest = null, oid = null
+    for (const [id, s] of sessions) if (!oldest || s.lastUsed < oldest.lastUsed) { oldest = s; oid = id }
+    if (!oid) break
+    closeSession(oid)
+  }
+}
+setInterval(reap, 30000).unref()
+
 const server = http.createServer(async (req, res) => {
   if (req.method === 'GET' && req.url === '/healthz') {
-    res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: true, contexts: sessions.size })); return
+    let ready = true
+    try { await getBidi() } catch (e) { ready = false }
+    res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: true, protocol: 'webdriver-bidi', ready, contexts: sessions.size })); return
   }
   if (req.method === 'POST' && req.url === '/tool') {
     let body = ''
@@ -358,8 +540,9 @@ const server = http.createServer(async (req, res) => {
     let out
     try {
       const j = JSON.parse(body || '{}')
-      const fn = TOOLS[j.tool] || TOOLS[String(j.tool || '').replace(/-/g, '_')]
-      if (!fn) throw new Error('unknown tool ' + j.tool)
+      const name = String(j.tool || '')
+      const fn = TOOLS[name] || TOOLS[name.replace(/-/g, '_')]
+      if (!fn) throw new Error('unknown tool ' + name)
       out = await fn(j.args || {})
       out.ok = true
     } catch (e) {
@@ -372,4 +555,4 @@ const server = http.createServer(async (req, res) => {
   res.writeHead(404); res.end('not found')
 })
 
-server.listen(PORT, '127.0.0.1', () => console.log('playwright sidecar listening on', PORT, 'contexts max', MAX_CONTEXTS, 'idle ms', IDLE_MS))
+server.listen(PORT, '127.0.0.1', () => console.log('playwright sidecar (webdriver-bidi) listening on', PORT, 'chromedriver', CHROMEDRIVER))

@@ -2,7 +2,7 @@
 
 Browser-automation **resource service** for easy-agent (ARP v1 over NATS), the successor of
 `easyagent-playwright-ext`. It drives headless Chromium via Playwright (`playwright-core`),
-one browser context per Agent session (per-resource binding, no shared state across Agents),
+one or more isolated browser contexts per resource (no shared state across Agents),
 and takes screenshots/PDFs through the public **file service** (`file:<code>`).
 
 ## Shape
@@ -12,10 +12,18 @@ and takes screenshots/PDFs through the public **file service** (`file:<code>`).
   identities. Roles: `developer` (drive the browser), `maintainer` (same + close all),
   `watcher` (read-only: snapshot/console/network/storage-state).
 - **Multiple contexts per resource**: `create_context` creates a new isolated BrowserContext each call (returns `context_id`); a browser resource may own many contexts; `list_contexts` lists them; `close_context` takes `context_id` (or `all:true`). When the resource has exactly one context, `context_id` may be omitted; with several contexts it is required.
-- A Node sidecar (`resources/playwright/sidecar/sidecar.mjs`, `playwright-core` +
-  Chrome headless shell) owns the browser: contexts, pages, accessibility snapshot,
-  locator engine, screenshot/PDF capture. The Go service speaks HTTP to it, so Go never
-  reimplements Playwright.
+- A Node sidecar (`resources/playwright/sidecar/sidecar.mjs`) owns the browser through
+  **WebDriver BiDi** (no CDP, no Playwright): it starts a BiDi session via chromedriver
+  (`webSocketUrl: true`), creates one `browser.createUserContext` + tab per context,
+  subscribes to `log.entryAdded`, `network.beforeRequestSent/responseCompleted`,
+  `browsingContext.userPromptOpened`, and runs every action as BiDi commands
+  (`script.evaluate`, `input.performActions`, `browsingContext.*`, `storage.*`).
+  Requirements: `chromedriver` matching the installed Chrome, and a `CHROME_BIN` if Chrome
+  is not on PATH (e.g. `/root/.cache/ms-playwright/chromium-1260/chrome-linux64/chrome`).
+- The accessibility snapshot (`snapshot`) is computed in-page by a JS function (roles +
+  accessible-ish names + interactive markers `data-ai-ref`), because BiDi has no native
+  AX tree API; refs resolve by `[data-ai-ref="eN"]`, and selectors support CSS, `//xpath`,
+  `text=`, `role=` (no Playwright `aria-ref`).
 - `create_context` opens an isolated BrowserContext; returns its `context_id` (= the
   resource's browser session id). Idle contexts are reaped (`-idle-timeout`, default 10m),
   `close_context` releases one (or `all`).
@@ -31,8 +39,10 @@ and takes screenshots/PDFs through the public **file service** (`file:<code>`).
 ## Run (dev)
 
 ```sh
-# sidecar (Node)
-cd resources/playwright/sidecar && npm install && PLAYWRIGHT_BROWSERS_PATH=/root/.cache/ms-playwright node sidecar.mjs 9222
+# chromedriver (matches the Chrome build) + chrome
+chromedriver --port=9515 &
+# sidecar (Node, no npm deps; uses global fetch/WebSocket)
+CHROME_BIN=/root/.cache/ms-playwright/chromium-1260/chrome-linux64/chrome node resources/playwright/sidecar/sidecar.mjs 9222
 # service
 go build -o bin/playwright-res ./cmd/playwright-res
 ./playwright-res -addr :8094 -nats nats://127.0.0.1:4222 -sidecar http://127.0.0.1:9222 -files-url http://127.0.0.1:8080

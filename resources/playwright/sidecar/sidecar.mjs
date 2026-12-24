@@ -57,96 +57,62 @@ function pageOf(s, pageIndex = 0) {
 /** Resolve a target: snapshot ref (e.g. e12) or a Playwright selector. */
 function locator(page, target) {
   if (!target) throw new Error('target/selector is required')
-  // ref from snapshot: tagged on the element as data-ai-ref
-  if (/^e\d+$/.test(String(target))) return page.locator(`[data-ai-ref="${target}"]`)
+  // ref from snapshot: Playwright's aria-ref engine resolves refs created by
+  // ariaSnapshot({mode:"ai"}) (stored in _lastAriaSnapshotForQuery)
+  if (/^e\d+$/.test(String(target))) return page.locator(`aria-ref=${target}`)
   return page.locator(String(target))
 }
 
-// Snapshot uses Chromium's REAL accessibility tree via CDP
-// (Accessibility.getFullAXTree) — Playwright exposes it through a CDP session.
-// Playwright's high-level page.accessibility was removed in recent versions, so
-// we talk CDP directly; the returned AX nodes carry backendDOMNodeId, which we
-// resolve to DOM elements to tag them with data-ai-ref (so locators can use the
-// ref). No framework JS is injected into the site; the only script is the
-// CDP Runtime.callFunctionOn that sets the attribute + reads a few fields.
-async function a11yTree(page, context) {
-  const cdp = await context.newCDPSession(page)
-  try {
-    const { nodes } = await cdp.send('Accessibility.getFullAXTree')
-    const byId = new Map()
-    for (const n of nodes) byId.set(n.nodeId, n)
-    // children index
-    const children = new Map()
-    for (const n of nodes) {
-      for (const cid of n.childIds || []) {
-        if (!children.has(n.nodeId)) children.set(n.nodeId, [])
-        children.get(n.nodeId).push(byId.get(cid))
-      }
+// Snapshot uses Playwright's own accessibility snapshot: page.ariaSnapshot({mode:"ai"})
+// (Playwright 1.66+). That is NOT CDP's Accessibility.getFullAXTree: Playwright
+// runs `generateAriaTree` inside the page (injected script) using the DOM +
+// computed roles/accessible-name rules, and in "ai" mode assigns refs
+// ([ref=e1], e2 ...) to interactable nodes and stores element->ref in
+// `_lastAriaSnapshotForQuery`; `aria-ref=e12` locators resolve against it.
+// So the refs come straight from Playwright, and we only parse the YAML-ish
+// snapshot text into lines + {ref, role, name}.
+function parseAriaYaml(text) {
+  // lines like: `- button "Go" [ref=e1]`, `- heading "Hello World" [level=1]`
+  const elements = []
+  const lines = []
+  for (const raw of String(text || "").split("\n")) {
+    if (!raw.trim()) continue
+    const indent = raw.match(/^ */)[0].length
+    let line = raw.trim().replace(/^- /, "")
+    let ref = ""
+    const rm = line.match(/\[ref=(e\d+)\]/)
+    if (rm) { ref = rm[1]; line = line.replace(rm[0], "").trim() }
+    // role + quoted name (+ props)
+    const m = line.match(/^([a-zA-Z0-9_-]+)(?: "((?:[^"\\]|\\.)*)")?(.*)$/)
+    if (m) {
+      const role = m[1]
+      const name = m[2] ? m[2].replace(/\\"/g, '"') : ""
+      const rest = (m[3] || "").trim()
+      elements.push({ ref, role, name, props: rest || undefined })
+      lines.push("  ".repeat(Math.min(Math.floor(indent / 2), 10)) + `${role}${name ? " " + JSON.stringify(name) : ""}${rest ? " " + rest : ""}${ref ? " [" + ref + "]" : ""}`)
+    } else {
+      lines.push("  ".repeat(Math.min(Math.floor(indent / 2), 10)) + line)
     }
-    const INTERACTIVE = new Set(['button','link','textbox','searchbox','checkbox','radio','combobox','listbox','menuitem','tab','switch','slider'])
-    const lines = []
-    const elements = []
-    let refN = 0
-    const INTERESTING = new Set(['button','link','textbox','searchbox','checkbox','radio','combobox','listbox','heading','menuitem','tab','switch','slider','image','StaticText'])
-    async function tag(node) {
-      if (!node.backendDOMNodeId) return null
-      try {
-        const { object } = await cdp.send('DOM.resolveNode', { backendNodeId: node.backendDOMNodeId })
-        const { result } = await cdp.send('Runtime.callFunctionOn', {
-          objectId: object.objectId,
-          returnByValue: true,
-          functionDeclaration: `function () {
-            const el = this; const tag = el.tagName ? el.tagName.toLowerCase() : ''
-            return { tag, href: el.getAttribute ? el.getAttribute('href') : null, type: el.getAttribute ? el.getAttribute('type') : null, value: 'value' in el ? el.value : undefined }
-          }`,
-        })
-        return result.value || {}
-      } catch { return null }
-    }
-    async function walk(node, depth) {
-      if (!node) return
-      const role = node.role?.value || ''
-      const name = (node.name?.value || '').trim()
-      const value = node.value?.value
-      let ref = ''
-      if (INTERESTIVE_HAS(role) || (role === 'generic' && node.backendDOMNodeId)) {
-        // tag only interactive-ish roles
-      }
-      if (INTERACTIVE.has(role)) {
-        const info = await tag(node)
-        if (info) {
-          refN++
-          ref = 'e' + refN
-          const obj = await cdp.send('DOM.resolveNode', { backendNodeId: node.backendDOMNodeId }).catch(() => null)
-          if (obj?.object?.objectId) {
-            await cdp.send('Runtime.callFunctionOn', {
-              objectId: obj.object.objectId, returnByValue: true,
-              functionDeclaration: `function (ref) { this.setAttribute('data-ai-ref', ref); return true }`,
-              arguments: [{ value: ref }],
-            }).catch(() => {})
-          }
-          elements.push({ ref, role, name, tag: info.tag, type: info.type || undefined, value: value ?? info.value, href: info.href || undefined })
-        }
-      } else if (INTERESTING.has(role) && (name || value !== undefined)) {
-        elements.push({ ref: '', role, name, value: value ?? undefined })
-      }
-      if (role && (INTERESTING.has(role) || INTERACTIVE.has(role)) && (name || value !== undefined || ref)) {
-        const pad = '  '.repeat(Math.min(depth, 8))
-        lines.push(`${pad}${role}${name ? ' ' + JSON.stringify(name) : ''}${value !== undefined && value !== '' ? ' value=' + JSON.stringify(value) : ''}${ref ? ' [' + ref + ']' : ''}`)
-      }
-      for (const c of children.get(node.nodeId) || []) await walk(c, depth + (role && (INTERESTING.has(role) || INTERACTIVE.has(role)) ? 1 : 0))
-    }
-    await walk(nodes.find(n => !n.parentId), 0)
-    return { lines, elements }
-  } finally {
-    await cdp.detach().catch(() => {})
   }
+  return { lines, elements }
 }
-function INTERESTIVE_HAS() { return false }
 
-async function snapshot(page, context, depth) {
-  const { lines, elements } = await a11yTree(page, context)
-  return { content: lines.join('\n'), elements }
+async function snapshot(page, depth) {
+  let text = ""
+  try {
+    const res = await page.ariaSnapshot({ mode: "ai", depth: depth || undefined })
+    // Playwright 1.66 returns {snapshot} or a string depending on build
+    text = typeof res === "string" ? res : (res && res.snapshot) || ""
+  } catch (e) {
+    // very old Playwright: no ariaSnapshot -> fall back to locator aria snapshot / DOM
+    text = ""
+  }
+  if (!text) {
+    // fallback: Playwright's locator aria snapshot (no refs)
+    try { text = await page.locator("body").ariaSnapshot() } catch {}
+  }
+  if (!text) text = "- document (empty)"
+  return parseAriaYaml(text)
 }
 
 const TOOLS = {
@@ -187,14 +153,14 @@ const TOOLS = {
   },
   async snapshot(args) {
     const s = await getSession(args.context_id); const p = pageOf(s)
-    const snap = await snapshot(p, s.context, args.depth)
-    const text = `Page: ${await p.title()} (${p.url()})\n` + snap.content
+    const snap = await snapshot(p, args.depth)
+    const text = `Page: ${await p.title()} (${p.url()})\n` + snap.lines.join("\n")
     return { content: text, data: { url: p.url(), title: await p.title(), elements: snap.elements } }
   },
   async find(args) {
     const s = await getSession(args.context_id); const p = pageOf(s)
     const re = args.regex ? new RegExp(args.text, 'i') : null
-    const snap = await snapshot(p, s.context, 8)
+    const snap = await snapshot(p, 8)
     const items = snap.elements.filter(i => re ? re.test(i.name || '') : (i.name || '').toLowerCase().includes(String(args.text).toLowerCase()))
     return { content: items.map(i => `${i.ref} ${i.role} ${JSON.stringify(i.name)}`).join('\n') || 'no matches', data: { matches: items } }
   },

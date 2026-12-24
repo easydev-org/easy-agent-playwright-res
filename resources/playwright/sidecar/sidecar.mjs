@@ -242,6 +242,52 @@ function submitScript(tool, args, run) {
   return { content: `accepted: job ${id} (result will arrive as a script-result event; poll with job-result)`, data: { accepted: true, job_id: id, status: 'running', tool, context_id: s.id } }
 }
 
+// i18n: localize tool result content for the invoke language (args.lang:
+// 'zh' | 'en', injected by the Go service from ctx.Language).
+function loc(lang) { return String(lang || '').toLowerCase().startsWith('zh') ? 'zh' : 'en' }
+const L10N = [
+  [/^accepted: job (\S+) \(result will arrive as a script-result event; poll with job-result\)$/, '已接受：任务 $1（结果会以 script-result 事件返回；也可用 job-result 轮询）'],
+  [/^browser context created: (\S+)$/, '浏览器上下文已创建：$1'],
+  [/^all browser contexts closed$/, '已关闭全部浏览器上下文'],
+  [/^unknown context_id: (.*)$/, '未知的 context_id：$1'],
+  [/^browser context closed: (\S+)$/, '浏览器上下文已关闭：$1'],
+  [/^navigated to (.*)$/, '已导航到 $1'],
+  [/^back to (.*)$/, '已后退到 $1'],
+  [/^no matches$/, '没有匹配项'],
+  [/^wait condition satisfied$/, '等待条件已满足'],
+  [/^viewport set to (\d+x\d+)$/, '视口已设置为 $1'],
+  [/^opened tab (\d+) (.*)$/, '已打开标签页 $1：$2'],
+  [/^selected tab (\d+): (.*)$/, '已切换到标签页 $1：$2'],
+  [/^closed tab (\d+)$/, '已关闭标签页 $1'],
+  [/^clicked (.*)$/, '已点击 $1'],
+  [/^typed into (.*)$/, '已输入到 $1'],
+  [/^hovered (.*)$/, '已悬停 $1'],
+  [/^selected (.*)$/, '已选择 $1'],
+  [/^pressed (.*)$/, '已按键 $1'],
+  [/^dragged (.*) -> (.*)$/, '已拖拽 $1 -> $2'],
+  [/^filled (\d+) field\(s\)$/, '已填写 $1 个字段'],
+  [/^next dialog will be (accepted|dismissed)$/, '下一个对话框将被处理：$1'],
+  [/^job (\S+) still running$/, '任务 $1 仍在运行'],
+  [/^job (\S+) failed: (.*)$/, '任务 $1 失败：$2'],
+  [/^job (\S+) result: (.*)$/, '任务 $1 结果：$2'],
+  [/^no console messages$/, '没有控制台消息'],
+  [/^no requests$/, '没有网络请求'],
+  [/^screenshot captured \((.*)\)$/, '已截图（$1）'],
+  [/^pdf captured \((.*)\)$/, '已生成 PDF（$1）'],
+  [/^uploaded (\d+) file\(s\)$/, '已上传 $1 个文件'],
+  [/^dropped$/, '已放置文件'],
+  [/^storage state applied$/, '存储状态已应用'],
+  [/^\(body not collected by BiDi events; status (\d+)\)$/, '（BiDi 事件不收集响应体；状态 $1）'],
+  [/^Page: (.*)$/, '页面：$1'],
+]
+function localizeContent(lang, text) {
+  if (loc(lang) !== 'zh' || typeof text !== 'string') return text
+  for (const [re, zh] of L10N) {
+    if (re.test(text)) return text.replace(re, zh)
+  }
+  return text
+}
+
 const TOOLS = {
   async create_context(args) {
     const b = await getBidi()
@@ -664,7 +710,9 @@ const server = http.createServer(async (req, res) => {
       const name = String(j.tool || '')
       const fn = lookupTool(name)
       if (!fn) throw new Error('unknown tool ' + name)
-      out = await fn(normalizeArgs(j.args || {}))
+      const a = normalizeArgs(j.args || {})
+      out = await fn(a)
+      if (out && typeof out.content === 'string') out.content = localizeContent(a.lang, out.content)
       out.ok = true
     } catch (e) {
       out = { ok: false, error: String(e?.message || e) }

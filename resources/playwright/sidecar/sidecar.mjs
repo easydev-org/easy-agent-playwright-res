@@ -46,6 +46,18 @@ async function createSession() {
   return { send, on: (fn) => listeners.push(fn), close, sid }
 }
 
+const eventLog = [] // { seq, type, user_context, payload, at }
+let eventSeq = 0
+function pushEvent(ctxSession, type, payload) {
+  if (!ctxSession) return
+  eventSeq++
+  eventLog.push({ seq: eventSeq, type, user_context: ctxSession.id, payload, at: Date.now() })
+  if (eventLog.length > 2000) eventLog.splice(0, eventLog.length - 2000)
+}
+// map a BiDi browsingContext (tab) id to its sidecar session
+function sessionByTab(tabId) { for (const s of sessions.values()) if (s.tabs.includes(tabId)) return s; return null }
+function sessionByUserContext(uc) { for (const s of sessions.values()) if (s.userContext === uc) return s; return null }
+
 let bidi = null
 async function getBidi() {
   if (!bidi) bidi = await createSession()
@@ -62,7 +74,7 @@ function newId() { return 'ctx_' + (++ctxSeq) + '_' + Date.now().toString(36) }
 
 async function setupSession() {
   const b = await getBidi()
-  await b.send('session.subscribe', { events: ['log.entryAdded', 'network.beforeRequestSent', 'network.responseCompleted', 'browsingContext.userPromptOpened', 'browsingContext.load'] }).catch(() => {})
+  await b.send('session.subscribe', { events: ['log.entryAdded', 'network.beforeRequestSent', 'network.responseCompleted', 'browsingContext.userPromptOpened', 'browsingContext.load', 'browsingContext.navigationStarted'] }).catch(() => {})
   b.on((m) => {
     const p = m.params || {}
     try {
@@ -72,20 +84,27 @@ async function setupSession() {
         let s = null
         for (const cand of sessions.values()) if (l.source?.context === cand.active || cand.tabs.includes(l.source?.context)) s = cand
         if (!s && sessions.size) s = [...sessions.values()].sort((a, b) => b.lastUsed - a.lastUsed)[0]
-        if (s) s.console.push({ type: l.level || 'log', text: (l.text || '').slice(0, 2000), at: Date.now() })
+        if (s) { s.console.push({ type: l.level || 'log', text: (l.text || '').slice(0, 2000), at: Date.now() }); pushEvent(s, 'console-entry', { level: l.level || 'log', text: (l.text || '').slice(0, 2000) }) }
       } else if (m.method === 'network.beforeRequestSent') {
         let s = null
         for (const cand of sessions.values()) if (cand.tabs.includes(p.context)) s = cand
-        if (s) s.requests.push({ id: p.request?.request, url: p.request?.url, method: p.request?.method, status: null, resourceType: p.initiator?.type, at: Date.now(), headers: p.request?.headers })
+        if (s) { s.requests.push({ id: p.request?.request, url: p.request?.url, method: p.request?.method, status: null, resourceType: p.initiator?.type, at: Date.now(), headers: p.request?.headers }); pushEvent(s, 'network-request', { url: p.request?.url, method: p.request?.method, resource_type: p.initiator?.type, request_id: p.request?.request }) }
       } else if (m.method === 'network.responseCompleted') {
         for (const cand of sessions.values()) {
           const rec = cand.requests.find(x => x.id === p.request?.request || (!p.request?.request && x.url === p.request?.url))
-          if (rec) { rec.status = p.response?.status; rec.headers = p.response?.headers || rec.headers; rec.resourceType = rec.resourceType || p.initiator?.type }
+          if (rec) { rec.status = p.response?.status; rec.headers = p.response?.headers || rec.headers; rec.resourceType = rec.resourceType || p.initiator?.type; pushEvent(cand, 'network-response', { url: p.request?.url || rec.url, status: p.response?.status, request_id: p.request?.request || rec.id }) }
         }
+      } else if (m.method === 'browsingContext.navigationStarted') {
+        const s = sessionByTab(p.context)
+        if (s) pushEvent(s, 'navigation-started', { url: p.url, browsing_context: p.context })
+      } else if (m.method === 'browsingContext.load') {
+        const s = sessionByTab(p.context)
+        if (s) pushEvent(s, 'loaded', { url: p.url, browsing_context: p.context })
       } else if (m.method === 'browsingContext.userPromptOpened') {
         let s = null
         for (const cand of sessions.values()) if (cand.tabs.includes(p.context)) s = cand
         if (s) {
+          pushEvent(s, 'user-prompt-opened', { type: p.type, message: p.message, default_value: p.defaultValue, browsing_context: p.context })
           const pol = promptPolicy.get(s.userContext) || { accept: false, text: '' }
           promptPolicy.delete(s.userContext)
           b.send('browsingContext.handleUserPrompt', { context: p.context, accept: pol.accept, userText: pol.text || undefined }).catch(() => {})
@@ -106,6 +125,7 @@ function closeSession(id) {
   const s = sessions.get(id)
   if (!s) return Promise.resolve(false)
   sessions.delete(id)
+  pushEvent(s, 'context-closed', { user_context: id })
   return getBidi().then(b => b.send('browser.removeUserContext', { userContext: s.userContext }).catch(() => {})).then(() => true)
 }
 
@@ -186,7 +206,7 @@ const TOOLS = {
     const tab = await b.send('browsingContext.create', { type: 'tab', userContext })
     const context = tab.context
     const id = newId()
-    const s = { userContext, tabs: [context], active: context, lastUsed: Date.now(), console: [], requests: [] }
+    const s = { id, userContext, tabs: [context], active: context, lastUsed: Date.now(), console: [], requests: [] }
     sessions.set(id, s)
     if (args.width && args.height) await b.send('browsingContext.setViewport', { context, viewport: { width: args.width, height: args.height } }).catch(() => {})
     return { content: `bidi user context created: ${id}`, data: { user_context: id } }
@@ -596,6 +616,15 @@ const server = http.createServer(async (req, res) => {
     }
     res.writeHead(200, { 'content-type': 'application/json' })
     res.end(JSON.stringify(out))
+    return
+  }
+  if (req.method === 'GET' && req.url.startsWith('/events')) {
+    const u = new URL(req.url, 'http://x')
+    const after = Number(u.searchParams.get('after') || 0)
+    const evs = eventLog.filter(e => e.seq > after)
+    const last = evs.length ? evs[evs.length - 1].seq : after
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ events: evs, last }))
     return
   }
   res.writeHead(404); res.end('not found')

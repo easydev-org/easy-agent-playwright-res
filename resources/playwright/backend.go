@@ -141,3 +141,60 @@ func (f *Fake) Tool(_ context.Context, tool string, args map[string]any) (Sideca
 		return SidecarResult{OK: true, Content: tool + " ok", Data: map[string]any{"ok": true, "url": f.pageURL}}, nil
 	}
 }
+
+// EventSource is implemented by the real sidecar: it exposes the BiDi event
+// stream (console-entry, network-request, network-response, user-prompt-opened,
+// navigation-started, loaded, context-closed) for ARP event forwarding.
+type SidecarEvent struct {
+	Seq         int64          `json:"seq"`
+	Type        string         `json:"type"`
+	UserContext string         `json:"user_context"`
+	Payload     map[string]any `json:"payload"`
+	At          int64          `json:"at"`
+}
+
+type EventSource interface {
+	Events(ctx context.Context, after int64) ([]SidecarEvent, int64, error)
+}
+
+func (s *Sidecar) Events(ctx context.Context, after int64) ([]SidecarEvent, int64, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.base+"/events?after="+itoa64(after), nil)
+	if err != nil {
+		return nil, after, err
+	}
+	resp, err := s.http.Do(req)
+	if err != nil {
+		return nil, after, err
+	}
+	defer resp.Body.Close()
+	var out struct {
+		Events []SidecarEvent `json:"events"`
+		Last   int64          `json:"last"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, after, err
+	}
+	return out.Events, out.Last, nil
+}
+
+func itoa64(n int64) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	var b [24]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		b[i] = '-'
+	}
+	return string(b[i:])
+}

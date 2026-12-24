@@ -43,6 +43,10 @@ func main() {
 		os.Exit(1)
 	}
 	srv := arp.NewServer(svc.ARP(), arp.Options{NATSConn: nc, FilesURL: *filesURL})
+	svc.SetNotifier(func(c context.Context, rt, rid, evType string, payload any) error {
+		return srv.NotifyEvent(c, rt, rid, evType, payload)
+	})
+	svc.StartEventPoll(ctx)
 	go func() {
 		mux := http.NewServeMux()
 		mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {

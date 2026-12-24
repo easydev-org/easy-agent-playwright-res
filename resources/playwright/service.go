@@ -25,7 +25,18 @@ type Service struct {
 	mu   sync.Mutex
 	idle time.Duration
 	ctxs map[string]map[string]time.Time // resource_id -> set of user_contexts (one browser resource may own MANY contexts)
+
+	subMu   sync.Mutex
+	subs    map[string]map[string]bool // resource_id -> subscribed event types
+	notify  Notifier
+	evMu    sync.Mutex
+	evAfter int64 // sidecar event cursor
 }
+
+// Notifier publishes an ARP event (set by main to srv.NotifyEvent).
+type Notifier func(ctx context.Context, resourceType, resourceID, eventType string, payload any) error
+
+func (s *Service) SetNotifier(n Notifier) { s.notify = n }
 
 type Options struct {
 	Backend     Backend
@@ -40,17 +51,15 @@ func New(opt Options) *Service {
 	if opt.IdleTimeout == 0 {
 		opt.IdleTimeout = 10 * time.Minute
 	}
-	s := &Service{be: opt.Backend, fc: opt.Files, idle: opt.IdleTimeout, ctxs: map[string]map[string]time.Time{}}
+	s := &Service{be: opt.Backend, fc: opt.Files, idle: opt.IdleTimeout, ctxs: map[string]map[string]time.Time{}, subs: map[string]map[string]bool{}}
 	svc := arp.New(ServiceID, "1.0.0")
-	svc.Description = "Playwright browser automation over a remote Chromium sidecar; one isolated context per browser resource."
+	svc.Description = "Browser automation over WebDriver BiDi; one role (user); watchable events."
 	svc.Resource(arp.ResourceType{Type: BrowserType, Stateful: true,
-		Description: "A browser session (one isolated browsing context (BiDi user context)). Resource id: browser/<session>[#<scope>]."})
+		Description: "A browser resource owning one or more BiDi user contexts. Resource id: browser/<name>[#<scope>]. Single role: user."})
 	svc.Roles(BrowserType, map[string]arp.Role{
-		"maintainer": {Level: 30, Description: "drive the browser and close contexts"},
-		"developer":  {Level: 20, Description: "drive the browser (create context, navigate, click, type, screenshot, ...)"},
-		"watcher":    {Level: 10, Description: "read-only inspection: snapshot, console, network, storage state"},
+		"user": {Level: 10, Description: "browser user: can drive every method and watch every browser event"},
 	})
-	svc.WithUI(BrowserType, arp.UI{Base: "/res-ui/" + ServiceID + "/1.0.0/", Version: "1.0.0", Detail: "browser/panel", Height: 260})
+	svc.WithUI(BrowserType, arp.UI{Base: "/res-ui/" + ServiceID + "/1.1.0/", Version: "1.1.0", Detail: "browser/panel", Height: 260})
 	s.svc = svc
 	s.register()
 	return s
@@ -425,7 +434,7 @@ type SetStorageArgs struct {
 func (s *Service) register() {
 	svc := s.svc
 	// ---- session ----
-	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "browsing-context-create", Effect: "write", RequiredScope: "browser:write", RequiredRole: "developer",
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "browsing-context-create", Effect: "write", RequiredScope: "browser:write", RequiredRole: "user",
 		TimeoutMS: 60000, Description: "Create a NEW isolated browsing context (BiDi user context) under this browser resource (a resource may own multiple contexts). Pass user_context on later calls to pick one.",
 		UI: &arp.UI{Card: "browser/session-card", Height: 160}},
 		func(ctx *arp.Ctx, a CreateContextArgs) (any, *arp.Error) {
@@ -442,7 +451,7 @@ func (s *Service) register() {
 			}
 			return map[string]any{"user_context": cid, "resource_id": ctx.Resource, "user_contexts": s.listUserContexts(ctx.Resource)}, nil
 		})
-	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "browsing-context-close", Effect: "write", RequiredScope: "browser:write", RequiredRole: "maintainer", Idempotent: true,
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "browsing-context-close", Effect: "write", RequiredScope: "browser:write", RequiredRole: "user", Idempotent: true,
 		TimeoutMS: 30000, Description: "Close one browsing context (BiDi user context) of this resource (user_context) or all of them (all=true)."},
 		func(ctx *arp.Ctx, a CloseArgs) (any, *arp.Error) {
 			if a.All {
@@ -471,7 +480,7 @@ func (s *Service) register() {
 			}
 			return map[string]any{"closed": 1, "user_context": cid, "user_contexts": s.listUserContexts(ctx.Resource)}, nil
 		})
-	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "browsing-context-list", Effect: "read", RequiredScope: "browser:read", RequiredRole: "watcher",
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "browsing-context-list", Effect: "read", RequiredScope: "browser:read", RequiredRole: "user",
 		Description: "List the browsing context (BiDi user context) ids owned by this browser resource."},
 		func(ctx *arp.Ctx, a EmptyArgs) (any, *arp.Error) {
 			ids := s.listUserContexts(ctx.Resource)
@@ -482,7 +491,7 @@ func (s *Service) register() {
 		})
 
 	// ---- read-only (watcher allowed) ----
-	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "page-snapshot", Effect: "read", RequiredScope: "browser:read", RequiredRole: "watcher", TimeoutMS: 60000,
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "page-snapshot", Effect: "read", RequiredScope: "browser:read", RequiredRole: "user", TimeoutMS: 60000,
 		Description: "Accessibility-style snapshot of the page with element refs (e1, e2...)."}, 
 		func(ctx *arp.Ctx, a SnapshotArgs) (any, *arp.Error) {
 			res, e := s.call(ctx.Cancel, ctx.Resource, "snapshot", withUserCtx(map[string]any{"depth": a.Depth, "boxes": a.Boxes}, a.UserContext))
@@ -491,7 +500,7 @@ func (s *Service) register() {
 			}
 			return s.result(res), nil
 		})
-	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "page-find", Effect: "read", RequiredScope: "browser:read", RequiredRole: "watcher", TimeoutMS: 60000,
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "page-find", Effect: "read", RequiredScope: "browser:read", RequiredRole: "user", TimeoutMS: 60000,
 		Description: "Find elements whose name/text matches (regex optional)."},
 		func(ctx *arp.Ctx, a FindArgs) (any, *arp.Error) {
 			res, e := s.call(ctx.Cancel, ctx.Resource, "find", withUserCtx(map[string]any{"text": a.Text, "regex": a.Regex}, a.UserContext))
@@ -500,7 +509,7 @@ func (s *Service) register() {
 			}
 			return s.result(res), nil
 		})
-	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "log-entries", Effect: "read", RequiredScope: "browser:read", RequiredRole: "watcher", TimeoutMS: 30000,
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "log-entries", Effect: "read", RequiredScope: "browser:read", RequiredRole: "user", TimeoutMS: 30000,
 		Description: "Console messages collected from pages in this context."},
 		func(ctx *arp.Ctx, a ConsoleArgs) (any, *arp.Error) {
 			args := map[string]any{"level": a.Level}
@@ -513,7 +522,7 @@ func (s *Service) register() {
 			}
 			return s.result(res), nil
 		})
-	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "network-request-list", Effect: "read", RequiredScope: "browser:read", RequiredRole: "watcher", TimeoutMS: 60000,
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "network-request-list", Effect: "read", RequiredScope: "browser:read", RequiredRole: "user", TimeoutMS: 60000,
 		Description: "List network requests (static: include static assets; filter: regex on URL)."},
 		func(ctx *arp.Ctx, a NetReqsArgs) (any, *arp.Error) {
 			res, e := s.call(ctx.Cancel, ctx.Resource, "network-requests", withUserCtx(map[string]any{"static": a.Static, "filter": a.Filter}, a.UserContext))
@@ -522,7 +531,7 @@ func (s *Service) register() {
 			}
 			return s.result(res), nil
 		})
-	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "network-request-get", Effect: "read", RequiredScope: "browser:read", RequiredRole: "watcher", TimeoutMS: 60000,
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "network-request-get", Effect: "read", RequiredScope: "browser:read", RequiredRole: "user", TimeoutMS: 60000,
 		Description: "Details for one network request by index (summary|headers|body)."},
 		func(ctx *arp.Ctx, a NetReqArgs) (any, *arp.Error) {
 			res, e := s.call(ctx.Cancel, ctx.Resource, "network-request", withUserCtx(map[string]any{"index": a.Index, "part": a.Part}, a.UserContext))
@@ -531,7 +540,7 @@ func (s *Service) register() {
 			}
 			return s.result(res), nil
 		})
-	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "storage-state-get", Effect: "read", RequiredScope: "browser:read", RequiredRole: "watcher", TimeoutMS: 30000,
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "storage-state-get", Effect: "read", RequiredScope: "browser:read", RequiredRole: "user", TimeoutMS: 30000,
 		Description: "Cookies + localStorage of this browser context."},
 		func(ctx *arp.Ctx, a StorageStateArgs) (any, *arp.Error) {
 			res, e := s.call(ctx.Cancel, ctx.Resource, "storage-state", withUserCtx(nil, a.UserContext))
@@ -542,7 +551,7 @@ func (s *Service) register() {
 		})
 
 	// ---- navigation ----
-	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "browsing-context-navigate", Effect: "write", RequiredScope: "browser:write", RequiredRole: "developer", TimeoutMS: 120000,
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "browsing-context-navigate", Effect: "write", RequiredScope: "browser:write", RequiredRole: "user", TimeoutMS: 120000,
 		Description: "Navigate the active page to a URL. UI card shows the resulting page.",
 		UI: &arp.UI{Card: "browser/page-card", Height: 200}},
 		func(ctx *arp.Ctx, a NavigateArgs) (any, *arp.Error) {
@@ -552,7 +561,7 @@ func (s *Service) register() {
 			}
 			return s.result(res), nil
 		})
-	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "browsing-context-traverse-history", Effect: "write", RequiredScope: "browser:write", RequiredRole: "developer", TimeoutMS: 60000,
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "browsing-context-traverse-history", Effect: "write", RequiredScope: "browser:write", RequiredRole: "user", TimeoutMS: 60000,
 		Description: "Go back in browser history."},
 		func(ctx *arp.Ctx, a BackArgs) (any, *arp.Error) {
 			res, e := s.call(ctx.Cancel, ctx.Resource, "navigate-back", withUserCtx(nil, a.UserContext))
@@ -561,7 +570,7 @@ func (s *Service) register() {
 			}
 			return s.result(res), nil
 		})
-	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "page-wait-for", Effect: "write", RequiredScope: "browser:write", RequiredRole: "developer", TimeoutMS: 180000,
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "page-wait-for", Effect: "write", RequiredScope: "browser:write", RequiredRole: "user", TimeoutMS: 180000,
 		Description: "Wait for text to appear/disappear, or a number of seconds."},
 		func(ctx *arp.Ctx, a WaitForArgs) (any, *arp.Error) {
 			res, e := s.call(ctx.Cancel, ctx.Resource, "wait-for", withUserCtx(map[string]any{"time": a.Time, "text": a.Text, "textGone": a.TextGone}, a.UserContext))
@@ -570,7 +579,7 @@ func (s *Service) register() {
 			}
 			return s.result(res), nil
 		})
-	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "browsing-context-set-viewport", Effect: "write", RequiredScope: "browser:write", RequiredRole: "developer", TimeoutMS: 30000,
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "browsing-context-set-viewport", Effect: "write", RequiredScope: "browser:write", RequiredRole: "user", TimeoutMS: 30000,
 		Description: "Set the viewport size."},
 		func(ctx *arp.Ctx, a ResizeArgs) (any, *arp.Error) {
 			res, e := s.call(ctx.Cancel, ctx.Resource, "resize", withUserCtx(map[string]any{"width": a.Width, "height": a.Height}, a.UserContext))
@@ -579,7 +588,7 @@ func (s *Service) register() {
 			}
 			return s.result(res), nil
 		})
-	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "browsing-context-tabs", Effect: "write", RequiredScope: "browser:write", RequiredRole: "developer", TimeoutMS: 60000,
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "browsing-context-tabs", Effect: "write", RequiredScope: "browser:write", RequiredRole: "user", TimeoutMS: 60000,
 		Description: "Manage tabs: list, new (optionally with url), select (index), close (index)."},
 		func(ctx *arp.Ctx, a TabsArgs) (any, *arp.Error) {
 			res, e := s.call(ctx.Cancel, ctx.Resource, "tabs", withUserCtx(map[string]any{"action": a.Action, "index": a.Index, "url": a.URL}, a.UserContext))
@@ -590,7 +599,7 @@ func (s *Service) register() {
 		})
 
 	// ---- interaction ----
-	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "input-click", Effect: "write", RequiredScope: "browser:write", RequiredRole: "developer", TimeoutMS: 60000,
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "input-click", Effect: "write", RequiredScope: "browser:write", RequiredRole: "user", TimeoutMS: 60000,
 		Description: "Click an element (snapshot ref e12 or a Playwright selector).",
 		UI: &arp.UI{Card: "browser/action-card", Height: 140}},
 		func(ctx *arp.Ctx, a ClickArgs) (any, *arp.Error) {
@@ -610,7 +619,7 @@ func (s *Service) register() {
 			}
 			return s.result(res), nil
 		})
-	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "input-type", Effect: "write", RequiredScope: "browser:write", RequiredRole: "developer", TimeoutMS: 60000,
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "input-type", Effect: "write", RequiredScope: "browser:write", RequiredRole: "user", TimeoutMS: 60000,
 		Description: "Fill an input (ref or selector) and optionally submit (Enter).",
 		UI: &arp.UI{Card: "browser/action-card", Height: 140}},
 		func(ctx *arp.Ctx, a TypeArgs) (any, *arp.Error) {
@@ -620,7 +629,7 @@ func (s *Service) register() {
 			}
 			return s.result(res), nil
 		})
-	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "input-hover", Effect: "write", RequiredScope: "browser:write", RequiredRole: "developer", TimeoutMS: 60000,
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "input-hover", Effect: "write", RequiredScope: "browser:write", RequiredRole: "user", TimeoutMS: 60000,
 		Description: "Hover an element."},
 		func(ctx *arp.Ctx, a HoverArgs) (any, *arp.Error) {
 			res, e := s.call(ctx.Cancel, ctx.Resource, "hover", withUserCtx(map[string]any{"target": a.Target}, a.UserContext))
@@ -629,7 +638,7 @@ func (s *Service) register() {
 			}
 			return s.result(res), nil
 		})
-	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "input-select-option", Effect: "write", RequiredScope: "browser:write", RequiredRole: "developer", TimeoutMS: 60000,
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "input-select-option", Effect: "write", RequiredScope: "browser:write", RequiredRole: "user", TimeoutMS: 60000,
 		Description: "Select option(s) in a <select>."},
 		func(ctx *arp.Ctx, a SelectArgs) (any, *arp.Error) {
 			res, e := s.call(ctx.Cancel, ctx.Resource, "select-option", withUserCtx(map[string]any{"target": a.Target, "values": a.Values}, a.UserContext))
@@ -638,7 +647,7 @@ func (s *Service) register() {
 			}
 			return s.result(res), nil
 		})
-	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "input-press-key", Effect: "write", RequiredScope: "browser:write", RequiredRole: "developer", TimeoutMS: 30000,
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "input-press-key", Effect: "write", RequiredScope: "browser:write", RequiredRole: "user", TimeoutMS: 30000,
 		Description: "Press a keyboard key (e.g. Enter, Tab, Control+a)."},
 		func(ctx *arp.Ctx, a KeyArgs) (any, *arp.Error) {
 			res, e := s.call(ctx.Cancel, ctx.Resource, "press-key", withUserCtx(map[string]any{"key": a.Key}, a.UserContext))
@@ -647,7 +656,7 @@ func (s *Service) register() {
 			}
 			return s.result(res), nil
 		})
-	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "input-drag", Effect: "write", RequiredScope: "browser:write", RequiredRole: "developer", TimeoutMS: 60000,
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "input-drag", Effect: "write", RequiredScope: "browser:write", RequiredRole: "user", TimeoutMS: 60000,
 		Description: "Drag from startTarget to endTarget."},
 		func(ctx *arp.Ctx, a DragArgs) (any, *arp.Error) {
 			res, e := s.call(ctx.Cancel, ctx.Resource, "drag", withUserCtx(map[string]any{"startTarget": a.StartTarget, "endTarget": a.EndTarget}, a.UserContext))
@@ -656,7 +665,7 @@ func (s *Service) register() {
 			}
 			return s.result(res), nil
 		})
-	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "input-fill-form", Effect: "write", RequiredScope: "browser:write", RequiredRole: "developer", TimeoutMS: 60000,
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "input-fill-form", Effect: "write", RequiredScope: "browser:write", RequiredRole: "user", TimeoutMS: 60000,
 		Description: "Fill several fields at once."},
 		func(ctx *arp.Ctx, a FillFormArgs) (any, *arp.Error) {
 			fields := make([]any, 0, len(a.Fields))
@@ -669,7 +678,7 @@ func (s *Service) register() {
 			}
 			return s.result(res), nil
 		})
-	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "browsing-context-handle-user-prompt", Effect: "write", RequiredScope: "browser:write", RequiredRole: "developer", TimeoutMS: 30000,
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "browsing-context-handle-user-prompt", Effect: "write", RequiredScope: "browser:write", RequiredRole: "user", TimeoutMS: 30000,
 		Description: "Accept or dismiss the next dialog (promptText for prompts)."},
 		func(ctx *arp.Ctx, a DialogArgs) (any, *arp.Error) {
 			res, e := s.call(ctx.Cancel, ctx.Resource, "handle-dialog", withUserCtx(map[string]any{"accept": a.Accept, "promptText": a.PromptText}, a.UserContext))
@@ -678,7 +687,7 @@ func (s *Service) register() {
 			}
 			return s.result(res), nil
 		})
-	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "script-evaluate", Effect: "write", RequiredScope: "browser:write", RequiredRole: "developer", TimeoutMS: 60000,
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "script-evaluate", Effect: "write", RequiredScope: "browser:write", RequiredRole: "user", TimeoutMS: 60000,
 		Description: "Run a JS function expression in the page and return its result."},
 		func(ctx *arp.Ctx, a EvaluateArgs) (any, *arp.Error) {
 			res, e := s.call(ctx.Cancel, ctx.Resource, "evaluate", withUserCtx(map[string]any{"function": a.Function}, a.UserContext))
@@ -687,7 +696,7 @@ func (s *Service) register() {
 			}
 			return s.result(res), nil
 		})
-	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "script-call-function", Effect: "write", RequiredScope: "browser:write", RequiredRole: "developer", TimeoutMS: 120000,
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "script-call-function", Effect: "write", RequiredScope: "browser:write", RequiredRole: "user", TimeoutMS: 120000,
 		Description: "Escape hatch: run a Playwright JS snippet with `page` and `context` in scope (replaces browser-run-code-unsafe)."},
 		func(ctx *arp.Ctx, a RunCodeArgs) (any, *arp.Error) {
 			res, e := s.call(ctx.Cancel, ctx.Resource, "run-code", withUserCtx(map[string]any{"code": a.Code}, a.UserContext))
@@ -698,7 +707,7 @@ func (s *Service) register() {
 		})
 
 	// ---- files ----
-	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "browsing-context-capture-screenshot", Effect: "write", RequiredScope: "browser:write", RequiredRole: "developer", TimeoutMS: 120000,
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "browsing-context-capture-screenshot", Effect: "write", RequiredScope: "browser:write", RequiredRole: "user", TimeoutMS: 120000,
 		Description: "Capture a screenshot (page or element); stored in the public file service and returned as file_code/file:<code>.",
 		UI: &arp.UI{Card: "browser/screenshot-card", Height: 220}},
 		func(ctx *arp.Ctx, a ScreenshotArgs) (any, *arp.Error) {
@@ -721,7 +730,7 @@ func (s *Service) register() {
 			}
 			return out, nil
 		})
-	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "browsing-context-print", Effect: "write", RequiredScope: "browser:write", RequiredRole: "developer", TimeoutMS: 120000,
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "browsing-context-print", Effect: "write", RequiredScope: "browser:write", RequiredRole: "user", TimeoutMS: 120000,
 		Description: "Save the page as PDF; stored in the public file service and returned as file_code/file:<code>.",
 		UI: &arp.UI{Card: "browser/file-card", Height: 120}},
 		func(ctx *arp.Ctx, a PDFArgs) (any, *arp.Error) {
@@ -748,7 +757,7 @@ func (s *Service) register() {
 			}
 			return out, nil
 		})
-	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "input-set-files", Effect: "write", RequiredScope: "browser:write", RequiredRole: "developer", TimeoutMS: 60000,
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "input-set-files", Effect: "write", RequiredScope: "browser:write", RequiredRole: "user", TimeoutMS: 60000,
 		Description: "Upload files given by file codes into the page's <input type=file>. (Sidecar receives names; codes are resolved through the file service.)"},
 		func(ctx *arp.Ctx, a FileUploadArgs) (any, *arp.Error) {
 			// The sidecar's setInputFiles needs local files; for a remote/CDP browser
@@ -768,7 +777,7 @@ func (s *Service) register() {
 			}
 			return s.result(res), nil
 		})
-	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "input-drop", Effect: "write", RequiredScope: "browser:write", RequiredRole: "developer", TimeoutMS: 60000,
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "input-drop", Effect: "write", RequiredScope: "browser:write", RequiredRole: "user", TimeoutMS: 60000,
 		Description: "Drop files (by file code) onto an element."},
 		func(ctx *arp.Ctx, a DropArgs) (any, *arp.Error) {
 			paths := make([]map[string]any, 0, len(a.Codes))
@@ -785,7 +794,7 @@ func (s *Service) register() {
 			}
 			return s.result(res), nil
 		})
-	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "storage-state-set", Effect: "write", RequiredScope: "browser:write", RequiredRole: "developer", TimeoutMS: 60000,
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "storage-state-set", Effect: "write", RequiredScope: "browser:write", RequiredRole: "user", TimeoutMS: 60000,
 		Description: "Load cookies/localStorage from a JSON file (file code previously saved by storage_state)."},
 		func(ctx *arp.Ctx, a SetStorageArgs) (any, *arp.Error) {
 			data, _, err := s.downloadFileBytes(ctx.Cancel, a.Code)
@@ -801,6 +810,52 @@ func (s *Service) register() {
 				return nil, e
 			}
 			return s.result(res), nil
+		})
+
+	// ---- event subscriptions (single role: everyone may watch every browser event) ----
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "watch-add", Effect: "write", RequiredScope: "browser:read", RequiredRole: "user",
+		Description: "Subscribe this browser resource to event types: console-entry, network-request, network-response, user-prompt-opened, navigation-started, loaded, context-closed."},
+		func(ctx *arp.Ctx, a WatchAddArgs) (any, *arp.Error) {
+			for _, ev := range a.Events {
+				if !watchableEvents[ev] {
+					return nil, arp.NewError(arp.ErrInvalidArgs, "unknown event type "+ev, map[string]any{"known_events": watchableList()})
+				}
+			}
+			s.subMu.Lock()
+			set := s.subs[ctx.Resource]
+			if set == nil {
+				set = map[string]bool{}
+				s.subs[ctx.Resource] = set
+			}
+			for _, ev := range a.Events {
+				set[ev] = true
+			}
+			cur := keysOf(set)
+			s.subMu.Unlock()
+			return map[string]any{"events": cur}, nil
+		})
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "watch-remove", Effect: "write", RequiredScope: "browser:read", RequiredRole: "user",
+		Description: "Unsubscribe from event types."},
+		func(ctx *arp.Ctx, a WatchRemoveArgs) (any, *arp.Error) {
+			s.subMu.Lock()
+			set := s.subs[ctx.Resource]
+			for _, ev := range a.Events {
+				delete(set, ev)
+			}
+			cur := keysOf(set)
+			s.subMu.Unlock()
+			return map[string]any{"events": cur}, nil
+		})
+	arp.TypedMethod(svc, BrowserType, arp.Method{MethodID: "watch-list", Effect: "read", RequiredScope: "browser:read", RequiredRole: "user",
+		Description: "List this browser resource's event subscriptions."},
+		func(ctx *arp.Ctx, a EmptyArgs) (any, *arp.Error) {
+			s.subMu.Lock()
+			cur := keysOf(s.subs[ctx.Resource])
+			s.subMu.Unlock()
+			if cur == nil {
+				cur = []string{}
+			}
+			return map[string]any{"events": cur}, nil
 		})
 
 	// provisioning: remember role for this browser resource (no agent identity)
@@ -856,4 +911,113 @@ func containsStr(xs []string, x string) bool {
 		}
 	}
 	return false
+}
+
+// Watchable browser events (from WebDriver BiDi: log.entryAdded,
+// network.beforeRequestSent, network.responseCompleted,
+// browsingContext.userPromptOpened, browsingContext.navigationStarted,
+// browsingContext.load, plus context-closed emitted by this service).
+var watchableEvents = map[string]bool{
+	"console-entry": true, "network-request": true, "network-response": true,
+	"user-prompt-opened": true, "navigation-started": true, "loaded": true,
+	"context-closed": true,
+}
+
+func watchableList() []string {
+	out := make([]string, 0, len(watchableEvents))
+	for k := range watchableEvents {
+		out = append(out, k)
+	}
+	return out
+}
+
+func keysOf(m map[string]bool) []string {
+	var out []string
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
+}
+
+func (s *Service) subscribed(rid, evType string) bool {
+	s.subMu.Lock()
+	defer s.subMu.Unlock()
+	set := s.subs[rid]
+	return set != nil && set[evType]
+}
+
+// anySubscriptions reports whether any resource is watching anything.
+func (s *Service) anySubscriptions() bool {
+	s.subMu.Lock()
+	defer s.subMu.Unlock()
+	for _, set := range s.subs {
+		if len(set) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// resourceForUserContext maps a BiDi user context id back to its resource_id.
+func (s *Service) resourceForUserContext(cid string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for rid, set := range s.ctxs {
+		if _, ok := set[cid]; ok {
+			return rid
+		}
+	}
+	return ""
+}
+
+// StartEventPoll polls the sidecar's BiDi event log and republishes subscribed
+// events as ARP events (core routes them to grant holders by resource_id).
+func (s *Service) StartEventPoll(ctx context.Context) {
+	es, ok := s.be.(EventSource)
+	if !ok {
+		return
+	}
+	go func() {
+		t := time.NewTicker(400 * time.Millisecond)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if !s.anySubscriptions() {
+					continue
+				}
+				evs, last, err := es.Events(ctx, s.currentCursor())
+				if err != nil || len(evs) == 0 {
+					continue
+				}
+				for _, ev := range evs {
+					rid := s.resourceForUserContext(ev.UserContext)
+					if rid == "" || !s.subscribed(rid, ev.Type) {
+						continue
+					}
+					if s.notify != nil {
+						payload := map[string]any{"user_context": ev.UserContext, "type": ev.Type}
+						for k, v := range ev.Payload {
+							payload[k] = v
+						}
+						_ = s.notify(ctx, BrowserType, rid, ev.Type, payload)
+					}
+				}
+				s.setCursor(last)
+			}
+		}
+	}()
+}
+
+func (s *Service) currentCursor() int64 { s.evMu.Lock(); defer s.evMu.Unlock(); return s.evAfter }
+func (s *Service) setCursor(n int64)    { s.evMu.Lock(); s.evAfter = n; s.evMu.Unlock() }
+
+// WatchAddArgs / WatchRemoveArgs are the subscription argument types.
+type WatchAddArgs struct {
+	Events []string `json:"events" validate:"required,minitems=1"`
+}
+type WatchRemoveArgs struct {
+	Events []string `json:"events" validate:"required,minitems=1"`
 }

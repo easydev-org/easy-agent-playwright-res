@@ -39,6 +39,12 @@ and takes screenshots/PDFs through the public **file service** (`file:<code>`).
   - `log-entries` (console), `network-request-list`, `network-request-get`
   - `storage-state-get`, `storage-state-set`
   - `user_context` argument selects which BiDi user context a call targets (omitted when the resource has exactly one).
+  - `watch-add` / `watch-remove` / `watch-list` — subscribe this browser resource to events
+    (`console-entry`, `network-request`, `network-response`, `user-prompt-opened`,
+    `navigation-started`, `loaded`, `context-closed`). Subscribed events are pushed as ARP
+    `Event`s on the resource id (core routes them to grant holders by resource_id). The
+    sidecar keeps a cursor event log (`GET /events?after=N`) that the Go service polls; the
+    pull methods (`log-entries`, `network-request-list`) still work as a fallback.
 - Everything goes over WebDriver BiDi; no CDP and no Playwright dependency in the sidecar.
 - Targets accept a snapshot `ref` (e.g. `e12`) or a Playwright selector.
 - No webhooks, no NATS beyond ARP invokes; the resource pushes no events in v1.

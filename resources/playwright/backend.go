@@ -106,16 +106,16 @@ func (f *Fake) Tool(_ context.Context, tool string, args map[string]any) (Sideca
 	defer f.mu.Unlock()
 	f.called = append(f.called, tool)
 	switch tool {
-	case "browsing-context-create":
+	case "create-context":
 		f.contexts++
 		id := fmt.Sprintf("ctx_%d", f.contexts)
-		return SidecarResult{OK: true, Content: "bidi user context created: " + id, Data: map[string]any{"user_context": id}}, nil
-	case "browsing-context-close":
+		return SidecarResult{OK: true, Content: "browser context created: " + id, Data: map[string]any{"context_id": id}}, nil
+	case "close-context":
 		return SidecarResult{OK: true, Content: "context closed"}, nil
-	case "browsing-context-navigate":
+	case "navigate":
 		f.pageURL, _ = args["url"].(string)
 		return SidecarResult{OK: true, Content: "navigated to " + f.pageURL, Data: map[string]any{"url": f.pageURL, "status": 200, "title": "Fake Page"}}, nil
-	case "page-snapshot":
+	case "snapshot":
 		elems := []map[string]any{{"ref": "e1", "role": "link", "name": "Example link", "tag": "a", "href": "https://example.com/"}}
 		return SidecarResult{OK: true, Content: "Page: Fake Page (" + f.pageURL + ")\ne1 link \"Example link\"", Data: map[string]any{"url": f.pageURL, "title": "Fake Page", "elements": elems}}, nil
 	case "take-screenshot":
@@ -133,10 +133,14 @@ func (f *Fake) Tool(_ context.Context, tool string, args map[string]any) (Sideca
 		return SidecarResult{OK: true, Content: "[log] hello from page", Data: map[string]any{"messages": []map[string]any{{"type": "log", "text": "hello from page"}}}}, nil
 	case "network-requests":
 		return SidecarResult{OK: true, Content: "0 GET 200 " + f.pageURL, Data: map[string]any{"requests": []map[string]any{{"url": f.pageURL, "method": "GET", "status": 200}}}}, nil
-	case "browsing-context-tabs":
+	case "tabs":
 		return SidecarResult{OK: true, Content: "0: " + f.pageURL, Data: map[string]any{"tabs": []map[string]any{{"index": 0, "url": f.pageURL}}}}, nil
 	case "storage-state":
 		return SidecarResult{OK: true, Content: "{}", Data: map[string]any{"cookies": []any{}, "origins": []any{}}}, nil
+	case "evaluate", "run-code":
+		return SidecarResult{OK: true, Content: "accepted: job job_1", Data: map[string]any{"accepted": true, "job_id": "job_1", "status": "running", "tool": tool}}, nil
+	case "job-result":
+		return SidecarResult{OK: true, Content: "job job_1 result: 42", Data: map[string]any{"job_id": "job_1", "status": "done", "result": 42}}, nil
 	default:
 		return SidecarResult{OK: true, Content: tool + " ok", Data: map[string]any{"ok": true, "url": f.pageURL}}, nil
 	}
@@ -148,7 +152,7 @@ func (f *Fake) Tool(_ context.Context, tool string, args map[string]any) (Sideca
 type SidecarEvent struct {
 	Seq         int64          `json:"seq"`
 	Type        string         `json:"type"`
-	UserContext string         `json:"user_context"`
+	ContextID   string         `json:"user_context"`
 	Payload     map[string]any `json:"payload"`
 	At          int64          `json:"at"`
 }

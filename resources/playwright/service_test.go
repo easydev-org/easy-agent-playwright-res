@@ -26,66 +26,79 @@ func TestSingleRoleFlowAndWatch(t *testing.T) {
 	}
 
 	// no context yet: snapshot conflicts
-	if rp := call("page-snapshot", map[string]any{}); rp.OK || rp.Error == nil || rp.Error.Code != arp.ErrConflict {
+	if rp := call("snapshot", map[string]any{}); rp.OK || rp.Error == nil || rp.Error.Code != arp.ErrConflict {
 		t.Fatalf("snapshot without context should conflict: %+v", rp.Error)
 	}
 	// create two user contexts
-	out1 := call("browsing-context-create", map[string]any{})
+	out1 := call("create-context", map[string]any{})
 	if !out1.OK {
 		t.Fatalf("create failed: %+v", out1.Error)
 	}
 	var r1 map[string]any
 	_ = json.Unmarshal(out1.Result, &r1)
-	c1, _ := r1["user_context"].(string)
-	out2 := call("browsing-context-create", map[string]any{})
+	c1, _ := r1["context_id"].(string)
+	out2 := call("create-context", map[string]any{})
 	var r2 map[string]any
 	_ = json.Unmarshal(out2.Result, &r2)
-	c2, _ := r2["user_context"].(string)
+	c2, _ := r2["context_id"].(string)
 	if c1 == "" || c2 == "" || c1 == c2 {
 		t.Fatalf("expected two distinct contexts, got %q %q", c1, c2)
 	}
-	// ambiguous without user_context
-	if rp := call("browsing-context-navigate", map[string]any{"url": "https://example.com/"}); rp.OK || rp.Error == nil || rp.Error.Code != arp.ErrConflict {
+	// ambiguous without context_id
+	if rp := call("navigate", map[string]any{"url": "https://example.com/"}); rp.OK || rp.Error == nil || rp.Error.Code != arp.ErrConflict {
 		t.Fatalf("ambiguous context should conflict: %+v", rp.Error)
 	}
 	// navigate/snapshot/click/type/screenshot with explicit context
-	if rp := call("browsing-context-navigate", map[string]any{"url": "https://example.com/", "user_context": c1}); !rp.OK {
+	if rp := call("navigate", map[string]any{"url": "https://example.com/", "context_id": c1}); !rp.OK {
 		t.Fatalf("navigate failed: %+v", rp.Error)
 	}
-	if rp := call("page-snapshot", map[string]any{"user_context": c1}); !rp.OK {
+	if rp := call("snapshot", map[string]any{"context_id": c1}); !rp.OK {
 		t.Fatalf("snapshot failed: %+v", rp.Error)
 	}
-	if rp := call("input-click", map[string]any{"target": "e1", "user_context": c1}); !rp.OK {
+	if rp := call("click", map[string]any{"target": "e1", "context_id": c1}); !rp.OK {
 		t.Fatalf("click failed: %+v", rp.Error)
 	}
-	if rp := call("input-type", map[string]any{"target": "input[name=q]", "text": "hello", "submit": true, "user_context": c1}); !rp.OK {
+	if rp := call("type", map[string]any{"target": "input[name=q]", "text": "hello", "submit": true, "context_id": c1}); !rp.OK {
 		t.Fatalf("type failed: %+v", rp.Error)
 	}
-	if rp := call("browsing-context-capture-screenshot", map[string]any{"fullPage": true, "user_context": c1}); !rp.OK {
+	if rp := call("take-screenshot", map[string]any{"fullPage": true, "context_id": c1}); !rp.OK {
 		t.Fatalf("screenshot failed: %+v", rp.Error)
 	}
 	// validation
-	if rp := call("browsing-context-navigate", map[string]any{"url": "not-a-url", "user_context": c1}); rp.OK || rp.Error == nil || rp.Error.Code != arp.ErrInvalidArgs {
+	if rp := call("navigate", map[string]any{"url": "not-a-url", "context_id": c1}); rp.OK || rp.Error == nil || rp.Error.Code != arp.ErrInvalidArgs {
 		t.Fatalf("bad url should be invalid_args: %+v", rp.Error)
 	}
-	if rp := call("browsing-context-tabs", map[string]any{"action": "explode", "user_context": c1}); rp.OK || rp.Error == nil || rp.Error.Code != arp.ErrInvalidArgs {
+	if rp := call("tabs", map[string]any{"action": "explode", "context_id": c1}); rp.OK || rp.Error == nil || rp.Error.Code != arp.ErrInvalidArgs {
 		t.Fatalf("bad tabs action should be invalid_args: %+v", rp.Error)
 	}
 	_ = c2
 	// foreign context rejected
-	if rp := call("page-snapshot", map[string]any{"user_context": "ctx_other"}); rp.OK || rp.Error == nil || rp.Error.Code != arp.ErrForbidden {
+	if rp := call("snapshot", map[string]any{"context_id": "ctx_other"}); rp.OK || rp.Error == nil || rp.Error.Code != arp.ErrForbidden {
 		t.Fatalf("foreign context should be forbidden: %+v", rp.Error)
 	}
-	// close one, then single remaining context works without user_context
-	if rp := call("browsing-context-close", map[string]any{"user_context": c2}); !rp.OK {
+	// close one, then single remaining context works without context_id
+	if rp := call("close-context", map[string]any{"context_id": c2}); !rp.OK {
 		t.Fatalf("close c2 failed: %+v", rp.Error)
 	}
-	if rp := call("page-snapshot", map[string]any{}); !rp.OK {
+	if rp := call("snapshot", map[string]any{}); !rp.OK {
 		t.Fatalf("snapshot with single context failed: %+v", rp.Error)
 	}
 	// watch: all events allowed for the single role
-	if rp := call("watch-add", map[string]any{"events": []string{"console-entry", "network-request", "network-response", "user-prompt-opened", "navigation-started", "loaded", "context-closed"}}); !rp.OK {
+	if rp := call("watch-add", map[string]any{"events": []string{"console-entry", "network-request", "network-response", "user-prompt-opened", "navigation-started", "loaded", "context-closed", "script-result"}}); !rp.OK {
 		t.Fatalf("watch-add failed: %+v", rp.Error)
+	}
+	// evaluate/run-code are async: accepted + job_id, result via job-result or script-result event
+	evOut := call("evaluate", map[string]any{"function": "() => 42", "context_id": c1})
+	if !evOut.OK {
+		t.Fatalf("evaluate failed: %+v", evOut.Error)
+	}
+	var evRes map[string]any
+	_ = json.Unmarshal(evOut.Result, &evRes)
+	if evRes["data"] == nil {
+		t.Fatalf("evaluate should return accepted job data: %s", string(evOut.Result))
+	}
+	if rp := call("job-result", map[string]any{"job_id": "job_1", "context_id": c1}); !rp.OK {
+		t.Fatalf("job-result failed: %+v", rp.Error)
 	}
 	if rp := call("watch-list", map[string]any{}); !rp.OK {
 		t.Fatalf("watch-list failed: %+v", rp.Error)
@@ -96,7 +109,7 @@ func TestSingleRoleFlowAndWatch(t *testing.T) {
 	if rp := call("watch-remove", map[string]any{"events": []string{"console-entry"}}); !rp.OK {
 		t.Fatalf("watch-remove failed: %+v", rp.Error)
 	}
-	if rp := call("browsing-context-close", map[string]any{"all": true}); !rp.OK {
+	if rp := call("close-context", map[string]any{"all": true}); !rp.OK {
 		t.Fatalf("close all failed: %+v", rp.Error)
 	}
 }

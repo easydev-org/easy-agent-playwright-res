@@ -67,6 +67,8 @@ async function getBidi() {
 // userContext (= isolated browser context) -> session state
 // { userContext, tabs: [contextId], active: contextId, lastUsed, console: [], requests: [], pendingPrompt: null }
 const sessions = new Map()
+const jobs = new Map() // job_id -> { id, tool, context_id, status, result?, error?, at }
+let jobSeq = 0
 let ctxSeq = 0
 let promptPolicy = new Map() // userContext -> {accept, text}
 
@@ -131,7 +133,7 @@ function closeSession(id) {
 
 async function getSession(id) {
   const s = sessions.get(id)
-  if (!s) throw new Error('unknown context_id ' + id + ' (call browsing-context-create first)')
+  if (!s) throw new Error('unknown context_id ' + id + ' (call create-context first)')
   s.lastUsed = Date.now()
   return s
 }
@@ -159,6 +161,22 @@ async function callIn(b, context, fnDecl, args = []) {
   const r = await b.send('script.evaluate', { expression: expr, target: { context }, awaitPromise: true, resultOwnership: 'none' })
   if (r.type === 'exception') throw new Error(r.exceptionDetails?.text || 'evaluate exception')
   return r.result
+}
+
+// Convert a BiDi RemoteValue back into a plain JS value (objects arrive as
+// [key, RemoteValue] pairs and arrays as RemoteValue lists).
+function plain(v) {
+  if (v === null || v === undefined) return null
+  switch (v.type) {
+    case 'undefined': case 'null': return null
+    case 'string': case 'number': case 'boolean': case 'bigint': return v.value
+    case 'array': return (v.value || []).map(plain)
+    case 'object': return Object.fromEntries((v.value || []).map(([k, x]) => [k, plain(x)]))
+    case 'set': return (v.value || []).map(plain)
+    case 'map': return Object.fromEntries((v.value || []).map(([k, x]) => [plain(k), plain(x)]))
+    case 'date': return v.value
+    default: return v.value !== undefined ? v.value : null
+  }
 }
 
 // Convert a plain JS value into a WebDriver BiDi RemoteValue argument.
@@ -199,6 +217,31 @@ async function resolveElement(b, context, target) {
   return sharedId
 }
 
+// Script execution (evaluate / run-code) is asynchronous: the tool call returns
+// a job_id immediately and the script runs in the background. When it finishes
+// the result is recorded in `jobs` (poll with job-result) AND pushed onto the
+// event log as a `script-result` event so subscribers get it in their inbox.
+function submitScript(tool, args, run) {
+  const s = sessions.get(args.context_id)
+  if (!s) throw new Error('unknown context_id ' + args.context_id + ' (call create-context first)')
+  const id = 'job_' + (++jobSeq) + '_' + Date.now().toString(36)
+  const job = { id, tool, context_id: s.id, status: 'running', at: Date.now() }
+  jobs.set(id, job)
+  s.lastUsed = Date.now()
+  ;(async () => {
+    try {
+      const b = await getBidi(); const c = tabOf(s)
+      const val = await run(b, c)
+      job.status = 'done'; job.result = val
+      pushEvent(s, 'script-result', { job_id: id, tool, ok: true, result: val, context_id: s.id })
+    } catch (e) {
+      job.status = 'error'; job.error = String(e?.message || e)
+      pushEvent(s, 'script-result', { job_id: id, tool, ok: false, error: job.error, context_id: s.id })
+    }
+  })()
+  return { content: `accepted: job ${id} (result will arrive as a script-result event; poll with job-result)`, data: { accepted: true, job_id: id, status: 'running', tool, context_id: s.id } }
+}
+
 const TOOLS = {
   async create_context(args) {
     const b = await getBidi()
@@ -209,34 +252,34 @@ const TOOLS = {
     const s = { id, userContext, tabs: [context], active: context, lastUsed: Date.now(), console: [], requests: [] }
     sessions.set(id, s)
     if (args.width && args.height) await b.send('browsingContext.setViewport', { context, viewport: { width: args.width, height: args.height } }).catch(() => {})
-    return { content: `bidi user context created: ${id}`, data: { user_context: id } }
+    return { content: `browser context created: ${id}`, data: { context_id: id } }
   },
   async close_context(args) {
-    if (args.all || !args.user_context) {
+    if (args.all || !args.context_id) {
       for (const id of [...sessions.keys()]) await closeSession(id)
-      return { content: 'all bidi user contexts closed', data: { closed: 'all' } }
+      return { content: 'all browser contexts closed', data: { closed: 'all' } }
     }
-    const s = sessions.get(args.user_context)
-    if (!s) return { content: 'unknown user_context: ' + args.user_context, data: { closed: args.user_context, ok: false } }
-    await closeSession(args.user_context)
-    return { content: 'user context closed: ' + args.user_context, data: { closed: args.user_context, ok: true } }
+    const s = sessions.get(args.context_id)
+    if (!s) return { content: 'unknown context_id: ' + args.context_id, data: { closed: args.context_id, ok: false } }
+    await closeSession(args.context_id)
+    return { content: `browser context closed: ${args.context_id}`, data: { closed: args.context_id, ok: true } }
   },
   async navigate(args) {
-    const b = await getBidi(); const s = await getSession(args.user_context); const c = tabOf(s)
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
     await b.send('browsingContext.navigate', { context: c, url: args.url, wait: 'complete', ...(args.timeout ? {} : {}) })
     const url = await evalIn(b, c, `function(){ return location.href }`)
     const title = await evalIn(b, c, `function(){ return document.title }`)
     return { content: `navigated to ${url}`, data: { url, title } }
   },
   async navigate_back(args) {
-    const b = await getBidi(); const s = await getSession(args.user_context); const c = tabOf(s)
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
     await b.send('browsingContext.traverseHistory', { context: c, delta: -1 })
     await new Promise(r => setTimeout(r, 300))
     const url = await evalIn(b, c, `function(){ return location.href }`)
     return { content: `back to ${url}`, data: { url } }
   },
   async snapshot(args) {
-    const b = await getBidi(); const s = await getSession(args.user_context); const c = tabOf(s)
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
     // No native accessibility tree in BiDi: compute an accessibility-style view
     // in the page (roles, accessible-ish names, interactive markers) and tag
     // interactive elements with data-ai-ref so refs resolve later.
@@ -260,7 +303,7 @@ const TOOLS = {
     return { content: `Page: ${snap.title} (${snap.url})\n` + lines.join('\n'), data: { url: snap.url, title: snap.title, elements: snap.elements } }
   },
   async find(args) {
-    const b = await getBidi(); const s = await getSession(args.user_context); const c = tabOf(s)
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
     const text = String(args.text || '')
     const re = args.regex ? new RegExp(text, 'i') : null
     let items = []
@@ -272,14 +315,14 @@ const TOOLS = {
     // if no refs yet, take a snapshot first
     let list = items
     if (!list.length) {
-      const snap = await TOOLS.snapshot({ context_id: args.user_context, depth: 8 })
+      const snap = await TOOLS.snapshot({ context_id: args.context_id, depth: 8 })
       const els = snap.data.elements || []
       list = els.filter(e => re ? re.test(e.name || '') : (e.name || '').toLowerCase().includes(text.toLowerCase()))
     }
     return { content: list.map(i => `${i.ref} ${i.role} ${JSON.stringify(i.name)}`).join('\n') || 'no matches', data: { matches: list } }
   },
   async wait_for(args) {
-    const b = await getBidi(); const s = await getSession(args.user_context); const c = tabOf(s)
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
     const timeout = (args.time ?? 10) * 1000
     if (args.text) {
       const r = await evalIn(b, c, `async function(t, timeout){ const start=Date.now(); while(Date.now()-start<timeout){ if((document.body?.innerText||'').includes(t)) return true; await new Promise(r=>setTimeout(r,150)); } return false }`, [args.text, timeout])
@@ -293,12 +336,12 @@ const TOOLS = {
     return { content: 'wait condition satisfied', data: { ok: true } }
   },
   async resize(args) {
-    const b = await getBidi(); const s = await getSession(args.user_context); const c = tabOf(s)
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
     await b.send('browsingContext.setViewport', { context: c, viewport: { width: args.width, height: args.height } })
     return { content: `viewport set to ${args.width}x${args.height}`, data: { width: args.width, height: args.height } }
   },
   async tabs(args) {
-    const b = await getBidi(); const s = await getSession(args.user_context)
+    const b = await getBidi(); const s = await getSession(args.context_id)
     const act = args.action || 'list'
     const tree = await b.send('browsingContext.getTree', {})
     const mine = (tree.contexts || []).filter(c => c.userContext === s.userContext)
@@ -328,7 +371,7 @@ const TOOLS = {
     throw new Error('unknown tabs action: ' + act)
   },
   async click(args) {
-    const b = await getBidi(); const s = await getSession(args.user_context); const c = tabOf(s)
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
     const el = await resolveElement(b, c, args.target)
     const button = args.button || 'left'
     const btnNum = button === 'right' ? 2 : button === 'middle' ? 1 : 0
@@ -345,7 +388,7 @@ const TOOLS = {
     return { content: `clicked ${args.target}`, data: { url } }
   },
   async type(args) {
-    const b = await getBidi(); const s = await getSession(args.user_context); const c = tabOf(s)
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
     const el = await resolveElement(b, c, args.target)
     // focus + select all + insert text via input actions, then verify via JS value
     await b.send('script.callFunction', { functionDeclaration: 'function(el){ el.focus(); if(el.select) el.select(); }', target: { context: c }, arguments: [{ sharedId: el }], awaitPromise: true, resultOwnership: 'none' })
@@ -366,13 +409,13 @@ const TOOLS = {
     return { content: `typed into ${args.target}${args.submit ? ' and submitted' : ''}`, data: { url } }
   },
   async hover(args) {
-    const b = await getBidi(); const s = await getSession(args.user_context); const c = tabOf(s)
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
     const el = await resolveElement(b, c, args.target)
     await b.send('input.performActions', { context: c, actions: [{ type: 'pointer', id: 'mouse', parameters: { pointerType: 'mouse' }, actions: [{ type: 'pointerMove', x: 0, y: 0, origin: { type: 'element', element: el } }] }] })
     return { content: `hovered ${args.target}`, data: { url: await evalIn(b, c, `function(){ return location.href }`) } }
   },
   async select_option(args) {
-    const b = await getBidi(); const s = await getSession(args.user_context); const c = tabOf(s)
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
     const el = await resolveElement(b, c, args.target)
     const vals = Array.isArray(args.values) ? args.values : [args.values]
     const chosen = await b.send('script.callFunction', {
@@ -382,7 +425,7 @@ const TOOLS = {
     return { content: `selected ${JSON.stringify(chosen.result?.value ?? vals)}`, data: { selected: chosen.result?.value ?? vals } }
   },
   async press_key(args) {
-    const b = await getBidi(); const s = await getSession(args.user_context); const c = tabOf(s)
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
     const key = String(args.key)
     const parts = key.split('+')
     const mods = parts.slice(0, -1).map(m => ({ ctrl: '\uE009', control: '\uE009', alt: '\uE00A', shift: '\uE008', meta: '\uE03D' }[m.toLowerCase()] || m))
@@ -397,7 +440,7 @@ const TOOLS = {
     return { content: `pressed ${key}`, data: { url: await evalIn(b, c, `function(){ return location.href }`) } }
   },
   async drag(args) {
-    const b = await getBidi(); const s = await getSession(args.user_context); const c = tabOf(s)
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
     const a = await resolveElement(b, c, args.startTarget)
     const z = await resolveElement(b, c, args.endTarget)
     await b.send('input.performActions', { context: c, actions: [{ type: 'pointer', id: 'mouse', parameters: { pointerType: 'mouse' }, actions: [
@@ -409,7 +452,7 @@ const TOOLS = {
     return { content: `dragged ${args.startTarget} -> ${args.endTarget}`, data: { url: await evalIn(b, c, `function(){ return location.href }`) } }
   },
   async fill_form(args) {
-    const b = await getBidi(); const s = await getSession(args.user_context); const c = tabOf(s)
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
     for (const f of args.fields || []) {
       const el = await resolveElement(b, c, f.target)
       if (f.type === 'checkbox' || f.type === 'radio') {
@@ -424,7 +467,7 @@ const TOOLS = {
     return { content: `filled ${args.fields?.length || 0} field(s)`, data: { url: await evalIn(b, c, `function(){ return location.href }`) } }
   },
   async handle_dialog(args) {
-    const b = await getBidi(); const s = await getSession(args.user_context); const c = tabOf(s)
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
     // set policy for the next prompt; if a prompt is already open, handle now
     promptPolicy.set(s.userContext, { accept: !!args.accept, text: args.promptText || '' })
     const open = await b.send('script.evaluate', { expression: '1', target: { context: c }, awaitPromise: true, resultOwnership: 'none' }).then(() => null).catch(() => null)
@@ -432,40 +475,47 @@ const TOOLS = {
     return { content: 'next dialog will be ' + (args.accept ? 'accepted' : 'dismissed'), data: { accept: !!args.accept } }
   },
   async evaluate(args) {
-    const b = await getBidi(); const s = await getSession(args.user_context); const c = tabOf(s)
-    const fnStr = String(args.function || '')
-    let expr = fnStr.trim().startsWith('function') || fnStr.includes('=>') ? `(${fnStr})()` : fnStr
-    const r = await b.send('script.evaluate', { expression: expr, target: { context: c }, awaitPromise: true, resultOwnership: 'none' })
-    if (r.type === 'exception') throw new Error(r.exceptionDetails?.text || 'evaluate exception')
-    const val = r.result?.value === undefined ? null : r.result.value
-    return { content: 'evaluated: ' + (JSON.stringify(val) ?? 'null').slice(0, 2000), data: { result: val } }
+    return submitScript('evaluate', args, async (b, c) => {
+      const fnStr = String(args.function || '')
+      const expr = fnStr.trim().startsWith('function') || fnStr.includes('=>') ? `(${fnStr})()` : fnStr
+      const r = await b.send('script.evaluate', { expression: expr, target: { context: c }, awaitPromise: true, resultOwnership: 'none' })
+      if (r.type === 'exception') throw new Error(r.exceptionDetails?.text || 'evaluate exception')
+      return plain(r.result)
+    })
   },
   async run_code(args) {
-    const b = await getBidi(); const s = await getSession(args.user_context); const c = tabOf(s)
-    // BiDi has no Playwright; run the snippet as async JS in the page. `page`
-    // is a tiny compatibility shim over DOM; prefer real evaluate/click methods.
-    const code = String(args.code || '')
-    const expr = `(async () => { const page = { evaluate: (f) => Promise.resolve(typeof f === 'function' ? f() : eval(f)), title: () => document.title, url: () => location.href, setViewportSize: async (v) => { window.__viewport = v } }; const context = page; ${code} })()`
-    const r = await b.send('script.evaluate', { expression: expr, target: { context: c }, awaitPromise: true, resultOwnership: 'none' })
-    if (r.type === 'exception') throw new Error(r.exceptionDetails?.text || 'run_code exception')
-    const val = r.result?.value === undefined ? null : r.result.value
-    return { content: 'result: ' + (JSON.stringify(val) ?? 'null').slice(0, 4000), data: { result: val } }
+    return submitScript('run-code', args, async (b, c) => {
+      // BiDi has no Playwright; run the snippet as async JS in the page. `page`
+      // is a tiny compatibility shim over DOM; prefer real evaluate/click methods.
+      const code = String(args.code || '')
+      const expr = `(async () => { const page = { evaluate: (f) => Promise.resolve(typeof f === 'function' ? f() : eval(f)), title: () => document.title, url: () => location.href, setViewportSize: async (v) => { window.__viewport = v } }; const context = page; ${code} })()`
+      const r = await b.send('script.evaluate', { expression: expr, target: { context: c }, awaitPromise: true, resultOwnership: 'none' })
+      if (r.type === 'exception') throw new Error(r.exceptionDetails?.text || 'run_code exception')
+      return plain(r.result)
+    })
+  },
+  async job_result(args) {
+    const j = jobs.get(String(args.job_id || ''))
+    if (!j) throw new Error('unknown job_id: ' + args.job_id)
+    if (j.status === 'running') return { content: `job ${j.id} still running`, data: { job_id: j.id, status: j.status, tool: j.tool, context_id: j.context_id } }
+    if (j.status === 'error') return { content: `job ${j.id} failed: ${j.error}`, data: { job_id: j.id, status: j.status, tool: j.tool, context_id: j.context_id, error: j.error } }
+    return { content: `job ${j.id} result: ` + (JSON.stringify(j.result) ?? 'null').slice(0, 4000), data: { job_id: j.id, status: j.status, tool: j.tool, context_id: j.context_id, result: j.result } }
   },
   async console_messages(args) {
-    const s = await getSession(args.user_context)
+    const s = await getSession(args.context_id)
     let arr = s.console
     if (args.level && args.level !== 'all') arr = arr.filter(c => c.type === args.level || (args.level === 'warning' && c.type === 'warn'))
     if (args.all === false) arr = arr.slice(-50)
     return { content: arr.map(c => `[${c.type}] ${c.text}`).join('\n') || 'no console messages', data: { messages: arr } }
   },
   async network_requests(args) {
-    const s = await getSession(args.user_context)
+    const s = await getSession(args.context_id)
     const arr = s.requests.filter(r => !args.static || !['image', 'stylesheet', 'font', 'script'].includes(r.resourceType))
     if (args.filter) { const re = new RegExp(args.filter, 'i'); const f = arr.filter(r => re.test(r.url)); return { content: f.map((r, i) => `${i} ${r.method} ${r.status ?? ''} ${r.url}`).join('\n'), data: { requests: f } } }
     return { content: arr.map((r, i) => `${i} ${r.method} ${r.status ?? ''} ${r.url}`).join('\n') || 'no requests', data: { requests: arr } }
   },
   async network_request(args) {
-    const s = await getSession(args.user_context)
+    const s = await getSession(args.context_id)
     const r = s.requests[args.index]; if (!r) throw new Error('request index out of range')
     if (args.part === 'headers') return { content: JSON.stringify(r.headers || {}), data: r.headers || {} }
     if (args.part === 'body') {
@@ -475,7 +525,7 @@ const TOOLS = {
     return { content: JSON.stringify(r), data: r }
   },
   async take_screenshot(args) {
-    const b = await getBidi(); const s = await getSession(args.user_context); const c = tabOf(s)
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
     const format = args.type === 'jpeg' ? { type: 'image/jpeg', quality: 0.9 } : { type: 'image/png' }
     let res
     if (args.target) {
@@ -490,13 +540,13 @@ const TOOLS = {
     return { content: `screenshot captured (${ext}, ${buf.length} bytes)`, data: { bytes: buf.length, type: args.type || 'png' }, file: { name: 'screenshot.' + ext, base64: res.data, mime: 'image/' + (args.type === 'jpeg' ? 'jpeg' : 'png') } }
   },
   async pdf_save(args) {
-    const b = await getBidi(); const s = await getSession(args.user_context); const c = tabOf(s)
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
     const res = await b.send('browsingContext.print', { context: c, background: args.printBackground !== false, landscape: !!args.landscape, format: args.format || 'A4', margin: { top: 1, bottom: 1, left: 1, right: 1 } })
     const buf = Buffer.from(res.data, 'base64')
     return { content: `pdf captured (${buf.length} bytes)`, data: { bytes: buf.length }, file: { name: 'page.pdf', base64: res.data, mime: 'application/pdf' } }
   },
   async file_upload(args) {
-    const b = await getBidi(); const s = await getSession(args.user_context); const c = tabOf(s)
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
     const files = Array.isArray(args.files) ? args.files : []
     const local = []
     const dir = fs.mkdtempSync(path.join('/tmp', 'pw-upload-'))
@@ -510,7 +560,7 @@ const TOOLS = {
     return { content: `uploaded ${local.length} file(s)`, data: { count: local.length } }
   },
   async drop(args) {
-    const b = await getBidi(); const s = await getSession(args.user_context); const c = tabOf(s)
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
     const el = await resolveElement(b, c, args.target)
     await b.send('script.callFunction', {
       functionDeclaration: `function(el, files) { const dt = new DataTransfer(); for (const f of files) { const bin=atob(f.base64||''); const arr=new Uint8Array(bin.length); for (let i=0;i<bin.length;i++) arr[i]=bin.charCodeAt(i); dt.items.add(new File([arr], f.name||'file')); } el.dispatchEvent(new DragEvent('drop', {dataTransfer: dt, bubbles:true, cancelable:true})); }`,
@@ -519,13 +569,13 @@ const TOOLS = {
     return { content: 'dropped', data: { count: args.paths?.length || 0 } }
   },
   async storage_state(args) {
-    const b = await getBidi(); const s = await getSession(args.user_context); const c = tabOf(s)
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
     const cookies = await b.send('storage.getCookies', { partition: { type: 'storageKey', userContext: s.userContext } }).then(r => r.cookies || []).catch(() => [])
     const ls = JSON.parse(await evalIn(b, c, `function(){ const out=[]; for (let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); out.push({name:k,value:localStorage.getItem(k)}) } return JSON.stringify({origin: location.origin, localStorage: out}) }`))
     return { content: JSON.stringify({ cookies, origins: [ls] }).slice(0, 4000), data: { cookies, origins: [ls] } }
   },
   async set_storage_state(args) {
-    const b = await getBidi(); const s = await getSession(args.user_context); const c = tabOf(s)
+    const b = await getBidi(); const s = await getSession(args.context_id); const c = tabOf(s)
     const st = args.state || {}
     if (Array.isArray(st.cookies) && st.cookies.length) await b.send('storage.setCookies', { cookies: st.cookies, partition: { type: 'storageKey', userContext: s.userContext } }).catch(() => {})
     for (const o of st.origins || []) {
@@ -538,6 +588,7 @@ const TOOLS = {
 
 // BiDi-native method names (also accept the previous names as aliases).
 const ALIASES = {
+  'job-result': 'job_result', 'job-result-get': 'job_result',
   'browsing-context-create': 'create_context',
   'browsing-context-close': 'close_context',
   'browsing-context-list': 'list_contexts',
@@ -576,6 +627,10 @@ const ALIASES = {
   'snapshot': 'snapshot', 'find': 'find', 'console-messages': 'console_messages',
   'network-requests': 'network_requests', 'network-request': 'network_request', 'storage-state': 'storage_state',
 }
+function normalizeArgs(args) {
+  if (args && args.context_id && !args.context_id) { args.context_id = args.context_id; delete args.context_id }
+  return args || {}
+}
 function lookupTool(name) {
   const n = String(name || '')
   const key = ALIASES[n] || n.replace(/-/g, '_')
@@ -609,7 +664,7 @@ const server = http.createServer(async (req, res) => {
       const name = String(j.tool || '')
       const fn = lookupTool(name)
       if (!fn) throw new Error('unknown tool ' + name)
-      out = await fn(j.args || {})
+      out = await fn(normalizeArgs(j.args || {}))
       out.ok = true
     } catch (e) {
       out = { ok: false, error: String(e?.message || e) }

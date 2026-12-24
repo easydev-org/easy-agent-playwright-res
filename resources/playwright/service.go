@@ -53,14 +53,14 @@ func New(opt Options) *Service {
 		opt.IdleTimeout = 10 * time.Minute
 	}
 	s := &Service{be: opt.Backend, fc: opt.Files, idle: opt.IdleTimeout, ctxs: map[string]map[string]time.Time{}, subs: map[string]map[string]bool{}}
-	svc := arp.New(ServiceID, "1.0.0")
+	svc := arp.New(ServiceID, "0.0.1")
 	svc.Description = "Browser automation over WebDriver BiDi; one role (user); watchable events."
 	svc.Resource(arp.ResourceType{Type: BrowserType, Stateful: true,
 		Description: "A browser resource owning one or more isolated browser contexts. Resource id: browser/<name>[#<scope>]. Single role: user."})
 	svc.Roles(BrowserType, map[string]arp.Role{
 		"user": {Level: 10, Description: "browser user: can drive every method and watch every browser event"},
 	})
-	svc.WithUI(BrowserType, arp.UI{Base: "/res-ui/" + ServiceID + "/1.1.0/", Version: "1.1.0", Detail: "browser/panel", Height: 260})
+	svc.WithUI(BrowserType, arp.UI{Base: "/res-ui/" + ServiceID + "/0.0.1/", Version: "0.0.1", Detail: "browser/panel", Height: 260})
 	s.svc = svc
 	s.register()
 	return s

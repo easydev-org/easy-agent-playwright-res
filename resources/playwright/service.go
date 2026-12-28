@@ -923,9 +923,12 @@ func (s *Service) register() {
 			return s.result(res), nil
 		})
 
-	// provisioning: remember role for this browser resource (no agent identity)
+	// provisioning (account model): core sends account_id + resource; the SDK
+	// records the resource on the account's resource list (creating the account
+	// if account_id is empty) and resolves ctx.Role per invoke from it. The
+	// provider never sees agent ids.
 	arp.Provision(svc, BrowserType, func(ctx *arp.Ctx, a arp.ProvisionArgs) (arp.ProvisionResult, *arp.Error) {
-		return arp.ProvisionResult{OK: true, ResourceID: a.ResourceID, Details: map[string]any{"role": a.Role}}, nil
+		return arp.ProvisionResult{OK: true, AccountID: a.AccountID, ResourceID: a.ResourceID, Details: map[string]any{"role": a.Role}}, nil
 	})
 	arp.Deprovision(svc, BrowserType, func(ctx *arp.Ctx, a arp.ProvisionArgs) *arp.Error {
 		for _, cid := range s.clearContextIDs(a.ResourceID) {

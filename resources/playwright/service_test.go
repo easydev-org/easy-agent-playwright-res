@@ -118,3 +118,39 @@ func TestFFFirefoxLabel(t *testing.T) {
 	// placeholder to keep test file compiling; browser tests run in the pod
 	_ = NewFake
 }
+
+// Account model: the account holds the browser resource with role user; an
+// account without the resource (or an unknown account) is forbidden.
+func TestAccountModelBrowserAccess(t *testing.T) {
+	accts := arp.NewMemoryAccountStore()
+	svc := New(Options{Backend: NewFake(), IdleTimeout: -1})
+	rid := BrowserType + "/sess-acc"
+	srv := arp.NewLocalServer(svc.ARP(), arp.Options{AccountStore: accts}, nil)
+	res := srv.DispatchProvision(arp.ProvisionArgs{RequestID: "p1", ResourceType: BrowserType, ResourceID: rid, Role: "user"})
+	if !res.OK || res.AccountID == "" {
+		t.Fatalf("provision: %+v", res)
+	}
+	call := func(acct, cid, method string, args any) arp.ResultPayload {
+		raw, _ := json.Marshal(args)
+		return srv.DispatchAccount(arp.Caller{}, cid, acct, BrowserType, rid, method, raw, cid, 5000)
+	}
+	if rp := call(res.AccountID, "a1", "create-context", map[string]any{}); !rp.OK {
+		t.Fatalf("account invoke: %+v", rp.Error)
+	}
+	if rp := call("acc-nope", "a2", "create-context", map[string]any{}); rp.OK || rp.Error == nil || rp.Error.Code != arp.ErrForbidden {
+		t.Fatalf("unknown account should be forbidden: %+v", rp)
+	}
+	// a second account for another resource id cannot use this browser resource
+	res2 := srv.DispatchProvision(arp.ProvisionArgs{RequestID: "p2", ResourceType: BrowserType, ResourceID: BrowserType + "/other", Role: "user"})
+	if !res2.OK {
+		t.Fatalf("provision other: %+v", res2)
+	}
+	if rp := call(res2.AccountID, "a3", "create-context", map[string]any{}); rp.OK || rp.Error == nil || rp.Error.Code != arp.ErrForbidden {
+		t.Fatalf("account not holding this resource should be forbidden: %+v", rp)
+	}
+	// deprovision removes the resource from the account
+	srv.DispatchDeprovision(arp.ProvisionArgs{AccountID: res.AccountID, ResourceType: BrowserType, ResourceID: rid})
+	if rp := call(res.AccountID, "a4", "create-context", map[string]any{}); rp.OK || rp.Error == nil || rp.Error.Code != arp.ErrForbidden {
+		t.Fatalf("deprovisioned resource should be forbidden: %+v", rp)
+	}
+}

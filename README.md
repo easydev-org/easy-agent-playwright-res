@@ -42,7 +42,8 @@ resource (no shared state across Agents), and takes screenshots/PDFs through the
   - `watch-add` / `watch-remove` / `watch-list` — subscribe this browser resource to events
     (`console-entry`, `network-request`, `network-response`, `user-prompt-opened`,
     `navigation-started`, `loaded`, `context-closed`, `script-result`). Subscribed events are pushed
-    as ARP `Event`s on the resource id (core routes them to grant holders by resource_id). The
+    as ARP `Event`s on the resource id; the SDK fills the account ids holding the resource and
+    core routes each event to the agents bound to those accounts. The
     browser backend keeps a cursor event log that the Go service polls; the pull methods
     (`console-messages`, `network-requests`, `job-result`) still work as a fallback.
   - `context_id` selects which browser context a call targets (omitted when the resource has
@@ -64,10 +65,14 @@ FIREFOX_BIN=/path/to/firefox ./playwright-res -addr :8094 -nats nats://127.0.0.1
 # optional Chrome via chromedriver: -browser chrome -driver-url http://127.0.0.1:9515 -browser-binary /path/to/chrome
 ```
 
-Grant a browser session to an Agent with a role:
+Grant a browser session to an Agent through its account (account model):
 
 ```sh
-curl -X POST :8080/v1/grants -d '{"agent_id":"a1","resource_type":"browser","resource_id":"browser/a1","role":"developer","scope":"browser:write"}'
+# bind a1 to a generated+registered account on playwright-res
+curl -X PUT :8080/v1/agents/a1/accounts/playwright-res -d '{}'
+# add the browser resource with role user to that account
+curl -X POST :8080/v1/accounts/playwright-res/<account_id>/resources \
+  -d '{"resource_type":"browser","resource_id":"browser/a1","role":"user","scope":"browser:write"}'
 ```
 
 ## Scope vs the old extension

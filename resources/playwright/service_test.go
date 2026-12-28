@@ -13,16 +13,18 @@ import (
 func TestSingleRoleFlowAndWatch(t *testing.T) {
 	be := NewFake()
 	svc := New(Options{Backend: be, IdleTimeout: -1})
-	rs := arp.NewMemoryRoleStore()
+	accts := arp.NewMemoryAccountStore()
+	acct := "acc-test"
 	rid := BrowserType + "/sess"
-	rs.Set(BrowserType, rid, "user")
-	srv := arp.NewLocalServer(svc.ARP(), arp.Options{RoleStore: rs}, nil)
+	accts.PutAccount(acct)
+	_ = accts.PutResource(acct, arp.ResourceBinding{ResourceType: BrowserType, ResourceID: rid, Role: "user"})
+	srv := arp.NewLocalServer(svc.ARP(), arp.Options{AccountStore: accts}, nil)
 	n := 0
 	call := func(method string, args any) arp.ResultPayload {
 		raw, _ := json.Marshal(args)
 		n++
 		id := fmt.Sprintf("c_%s_%d", method, n)
-		return srv.Dispatch(arp.Caller{}, id, BrowserType, rid, method, raw, id, 5000)
+		return srv.DispatchAccount(arp.Caller{}, id, acct, BrowserType, rid, method, raw, id, 5000)
 	}
 
 	// no context yet: snapshot conflicts
